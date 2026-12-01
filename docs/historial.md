@@ -484,3 +484,21 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   kernel usó PCID y pasó toda la suite (5 246 257 entradas desde anillo 3,
   todas con la raíz de usuario). Desde ahí está prendido por defecto
   (`nopcid` lo apaga).
+
+## Fuzzing en el host (hecho)
+
+* `cargo-fuzz` (libFuzzer con AddressSanitizer) sobre lo que el kernel y
+  las cells leen de afuera: el ELF de una cell, el device tree del
+  firmware, los mensajes de IPC, las tramas del enlace entre máquinas y el
+  disco del almacén. Cada objetivo comprueba más que «no entra en pánico»:
+  lo que acepta `elf::parse` cumple las reglas del cargador; un mensaje
+  aceptado vuelve a dar los mismos bytes; con un atacante en el medio, el
+  enlace acepta exactamente las tramas intactas y en orden; el almacén
+  montado sobre un disco con bytes cambiados nunca devuelve datos que no
+  coinciden con su hash. Ver [`fuzz/README.md`](../fuzz/README.md).
+* Un error sembrado en cada uno (sacar W^X, sacar `validate`, aceptar
+  saltos de secuencia, indexar sin verificar el FDT, no comparar el hash
+  de los datos) lo encuentra el fuzzer en menos de 10 segundos.
+* La CI corre un minuto por objetivo y guarda el corpus entre corridas.
+  `caos`, el fuzzer de syscalls dentro de QEMU, ya usaba una semilla
+  distinta en cada corrida.
