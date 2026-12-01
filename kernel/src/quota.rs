@@ -40,6 +40,7 @@
 
 use crate::sync::IrqSpinLock;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nsos_abi::Error;
 use nsos_kcore::quota::Quota;
 
@@ -81,6 +82,12 @@ pub enum Res {
 /// Cuenta de memoria de una cell.
 pub struct Account {
     state: IrqSpinLock<State>,
+    /// Copia de `state.cpu.avail` (la reserva de CPU), para que el
+    /// scheduler sepa sin tomar el lock que una cell no tiene reserva (la
+    /// mayoría). Solo cambia con el lock tomado y las interrupciones
+    /// apagadas, así que el scheduler (con un solo procesador) nunca ve
+    /// una copia distinta del valor.
+    cpu_units: AtomicU64,
     /// Supervisor: quien recibe la cuenta cuando la cell muere.
     parent: Option<Arc<Account>>,
 }
@@ -129,6 +136,7 @@ pub fn root() -> Arc<Account> {
 impl Account {
     fn new(frames: Quota, kmem: Quota, cpu: Quota, parent: Option<Arc<Account>>) -> Self {
         Self {
+            cpu_units: AtomicU64::new(cpu.avail),
             state: IrqSpinLock::new(State {
                 frames,
                 kmem,
@@ -198,6 +206,7 @@ impl Account {
             let frames = g.frames.split(q).expect("comprobado arriba");
             let kmem = g.kmem.split(k).expect("comprobado arriba");
             let cpu = g.cpu.split(cpu).expect("comprobado arriba");
+            self.cpu_units.store(g.cpu.avail, Ordering::Relaxed);
             // Lo que le queda en este período no puede pasar de su reserva nueva.
             g.cpu_left_ns = g.cpu_left_ns.min(g.cpu.avail * CPU_UNIT_NS);
             (frames, kmem, cpu)
@@ -220,9 +229,13 @@ impl Account {
     }
 
     /// ¿Le queda reserva de CPU en el período de `now_ns`? Una cell muerta,
-    /// no.
+    /// no. Sin reserva, contesta sin tomar el lock.
     pub fn cpu_in_reserve(&self, now_ns: u64) -> bool {
+        if self.cpu_units.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let mut g = self.state.lock();
+        debug_assert_eq!(self.cpu_units.load(Ordering::Relaxed), g.cpu.avail);
         if g.dead {
             return false;
         }
@@ -230,9 +243,19 @@ impl Account {
         g.cpu_left_ns > 0
     }
 
+    /// Tiempo de reserva que le queda en el período de `now_ns`.
+    pub fn cpu_left_ns(&self, now_ns: u64) -> u64 {
+        let mut g = self.state.lock();
+        Self::refresh_cpu(&mut g, now_ns);
+        g.cpu_left_ns
+    }
+
     /// Le cobra `ns` de CPU (lo que corrió hasta `now_ns`) a la reserva del
-    /// período.
+    /// período. Sin reserva no hay nada que cobrar (y no toma el lock).
     pub fn cpu_charge(&self, ns: u64, now_ns: u64) {
+        if self.cpu_units.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let mut g = self.state.lock();
         Self::refresh_cpu(&mut g, now_ns);
         g.cpu_left_ns = g.cpu_left_ns.saturating_sub(ns);
@@ -256,6 +279,7 @@ impl Account {
         g.frames = Quota::default();
         g.kmem = Quota::default();
         g.cpu = Quota::default();
+        self.cpu_units.store(0, Ordering::Relaxed);
         g.cpu_left_ns = 0;
         g.dead = true;
     }
@@ -267,8 +291,14 @@ impl Account {
             parent.absorb(frames, kmem, cpu);
             return;
         }
+        // La reserva que vuelve cuenta desde el período siguiente: lo que le
+        // queda en este no sube (en `Cpu.lean`, `left` solo baja dentro de
+        // un período). Sin esto, una cuenta que todavía no había corrido en
+        // el período lo empezaba con la reserva de la hija sumada.
+        Self::refresh_cpu(&mut g, crate::arch::time::now_ns());
         let ok = g.frames.absorb(frames) && g.kmem.absorb(kmem) && g.cpu.absorb(cpu);
         assert!(ok, "cuenta fuera de rango");
+        self.cpu_units.store(g.cpu.avail, Ordering::Relaxed);
     }
 
     /// Cuota disponible de marcos.

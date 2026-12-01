@@ -219,10 +219,14 @@ extern "C" fn kmain() -> ! {
         });
     }
 
-    // Demo: arrancar las cells de ejemplo.
-    if let Err(e) = boot_demo_cells() {
-        kprintln!("no se pudieron arrancar las cells: {}", e);
-    }
+    // Demo: arrancar las cells de ejemplo, desde un hilo del kernel (este
+    // contexto es el idle, que solo corre con la cola vacía: con cells que
+    // giran, las últimas tardarían en arrancar).
+    sched::spawn("arranque", || {
+        if let Err(e) = boot_demo_cells() {
+            kprintln!("no se pudieron arrancar las cells: {}", e);
+        }
+    });
 
     // Este contexto es ahora el hilo idle.
     loop {
