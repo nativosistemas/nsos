@@ -160,3 +160,42 @@ jobs:
           cargo kani setup
       - name: Pruebas de Kani
         run: make kani
+
+  # Fuzzing en el host (fuzz/README.md): un minuto por objetivo. El corpus
+  # se guarda entre corridas, así cada una sigue donde quedó la anterior.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: fuzz
+      # Las versiones están en la clave: al subir alguna, cambiarla.
+      - name: Caché de cargo-fuzz
+        id: fuzz-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu
+          key: cargo-fuzz-0.13.2-nightly-2026-08-21-${{ runner.os }}
+      - name: Instalar cargo-fuzz
+        if: steps.fuzz-cache.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install nightly-2026-08-21 --profile minimal
+          cargo install --locked cargo-fuzz --version 0.13.2
+      - name: Corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzzing
+        run: make fuzz FUZZ_SECONDS=60
+      - name: Entradas que fallaron
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts

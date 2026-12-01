@@ -34,9 +34,7 @@ Cada hito se entrega como un PR con tests y documentación.
 En orden de prioridad según el [modelo de amenazas](amenazas.md). El detalle
 de lo ya hecho está en el [historial](historial.md).
 
-1. **Fuzzing en el host** con `cargo-fuzz` (ELF, FDT, `Message::from_bytes`,
-   layout del almacén, enlace) y `caos` con semilla al azar en la CI.
-2. Después: handoff, SMP, IOMMU y Raspberry Pi 4 y 5 (ver
+1. Handoff, SMP, IOMMU y Raspberry Pi 4 y 5 (ver
    [`arm64.md`](arm64.md)).
 
 ## Riesgos

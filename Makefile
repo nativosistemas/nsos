@@ -1,7 +1,7 @@
 # Paquetes de las cells: cada carpeta de `cells/` (menos el runtime `rt`).
 CELL_PKGS := -p nsos-rt $(patsubst cells/%/,-p cell-%,$(filter-out cells/rt/,$(sort $(wildcard cells/*/))))
 
-.PHONY: all iso run run-uefi run-arm run-almacen test smoke smoke-uefi smoke-arm smoke-almacen demo-almacen lint verify kani clean
+.PHONY: all iso run run-uefi run-arm run-almacen test smoke smoke-uefi smoke-arm smoke-almacen demo-almacen lint verify kani fuzz clean
 
 all: iso
 
@@ -45,6 +45,11 @@ smoke-almacen:
 demo-almacen:
 	tools/store-test.sh 10
 
+# Fuzzing en el host (nightly + cargo-fuzz): FUZZ_SECONDS por objetivo.
+FUZZ_SECONDS ?= 60
+fuzz:
+	tools/fuzz.sh $(FUZZ_SECONDS)
+
 smoke-uefi:
 	tools/smoke-test.sh --uefi
 
@@ -53,6 +58,7 @@ smoke-arm:
 
 lint:
 	cargo fmt --check
+	cargo fmt --check --manifest-path fuzz/Cargo.toml
 	cargo clippy -p nsos-abi -p nsos-kcore -p nsos-link -p nsos-store -p nsos-contract --all-targets -- -D warnings
 	cargo clippy -p nsos-kernel --target x86_64-unknown-none -- -D warnings
 	cargo clippy -p nsos-kernel --target aarch64-unknown-none-softfloat -- -D warnings

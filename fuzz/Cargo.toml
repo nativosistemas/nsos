@@ -1,0 +1,58 @@
+# Objetivos de fuzzing (cargo-fuzz, libFuzzer). Ver `fuzz/README.md`.
+# Fuera del workspace: necesita nightly y `-Zsanitizer`.
+[package]
+name = "nsos-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nsos-abi = { path = "../crates/abi" }
+nsos-kcore = { path = "../crates/kcore" }
+nsos-link = { path = "../crates/link" }
+nsos-store = { path = "../crates/store" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "elf"
+path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fdt"
+path = "fuzz_targets/fdt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "msg"
+path = "fuzz_targets/msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store"
+path = "fuzz_targets/store.rs"
+test = false
+doc = false
+bench = false

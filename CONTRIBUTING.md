@@ -18,6 +18,7 @@ falta, porque…". La CI rechaza un PR sin esa sección.
 | define o cambia un **protocolo** entre cells o máquinas (actualización, migración, enlace, supervisión) | **Lean**: modelo de estados y teoremas; si es un contrato de `contract!`, su tabla en `Nsos/Contract.lean` (con `check` demostrado y exportada por `tracegen`) | `verification/lean/Nsos/` |
 | cambia el **modelo de capacidades, IPC o memoria** (quién puede tener o tocar qué) | **Lean**, extendiendo el modelo existente | `System.lean`, `Ipc.lean`, `Memory.lean` |
 | cambia **código de `crates/kcore`, `crates/abi`, `crates/link`, `crates/store` o `crates/contract`** (lógica sin `unsafe`) | **Kani** sobre el código real | `verification/kani.md` |
+| agrega o cambia un **parser de datos de afuera** (ELF, device tree, mensajes, tramas, disco) | Además de Kani, un objetivo de **fuzzing** que compruebe lo que el parser promete, y un error sembrado que el fuzzer encuentre | `fuzz/README.md` |
 | agrega **`unsafe`** o toca hardware | Registro en `docs/unsafe.md` (lo exige `tools/audit-unsafe.sh`) y, si hay una propiedad que la CPU hace cumplir, una **prueba negativa** en QEMU | `tools/smoke-test.sh` |
 | es solo documentación, herramientas o una cell de ejemplo sin privilegios | Nada formal; se dice por qué | — |
 
@@ -54,7 +55,8 @@ La sección "Verificación formal" responde:
 * `make lint` (formato, clippy, auditoría de `unsafe`), `make test`,
   `make smoke` y `make smoke-arm` tienen que pasar. Los que tocan el modelo en
   Lean corren también `make verify`. Los que tocan `kcore`, `abi`, `link`,
-  `store` o `contract` corren también `make kani`.
+  `store` o `contract` corren también `make kani`, y si tocan un parser
+  con objetivo de fuzzing, `make fuzz`.
 * `unsafe` solo en el kernel y en `cells/rt`, siempre con un comentario
   `SAFETY:` y registrado en `docs/unsafe.md`. `abi`, `kcore`, `link`,
   `store` y `contract` tienen `forbid(unsafe_code)`; las cells, `deny(unsafe_code)`.
