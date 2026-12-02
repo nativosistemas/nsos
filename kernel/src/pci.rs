@@ -345,6 +345,43 @@ impl Device {
         (base != 0 && size != 0).then_some((base, size))
     }
 
+    /// Programa y habilita la capacidad MSI del dispositivo con la
+    /// dirección y el dato dados (solo la usa la prueba del remapeo de
+    /// interrupciones). Devuelve si el dispositivo tiene MSI.
+    #[cfg(target_arch = "x86_64")]
+    pub fn program_msi(&self, addr: u32, data: u16) -> bool {
+        let rd = |o: u8| config_read(self.bus, self.dev, self.func, o);
+        let wr = |o: u8, v: u32| config_write(self.bus, self.dev, self.func, o, v);
+        if rd(0x04) >> 16 & 1 << 4 == 0 {
+            return false; // sin lista de capacidades
+        }
+        let mut p = (rd(0x34) & 0xfc) as u8;
+        for _ in 0..48 {
+            if p == 0 {
+                return false;
+            }
+            let h = rd(p);
+            if h & 0xff == 0x05 {
+                let ctrl = h >> 16;
+                let wide = ctrl & 1 << 7 != 0;
+                wr(p + 4, addr);
+                let data_off = if wide {
+                    wr(p + 8, 0);
+                    p + 0xc
+                } else {
+                    p + 8
+                };
+                let d = rd(data_off) & !0xffff;
+                wr(data_off, d | data as u32);
+                // Una sola interrupción, habilitada.
+                wr(p, (h & 0xffff) | ((ctrl & !(7 << 4)) | 1) << 16);
+                return true;
+            }
+            p = ((h >> 8) & 0xfc) as u8;
+        }
+        false
+    }
+
     /// Habilita decodificación de E/S y bus master (DMA).
     pub fn enable_io_and_dma(&self) {
         let cmd = config_read(self.bus, self.dev, self.func, 0x04);

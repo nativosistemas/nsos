@@ -30,6 +30,7 @@ físico.
 | En ARM64, lo que ve el kernel es lo que hace cumplir la MMU | Codec entre entradas neutras y descriptores ARM64 (`kcore::paging_arm64`); `TCR_EL1` con permisos jerárquicos y sin PBHA; `SCTLR_EL1.WXN` | Kani: `codec_roundtrip`, `hw_agrees_with_view`, `map_then_hw` contra un modelo de la MMU escrito desde el manual (4 mutaciones las rompen); `intruso`, `fragil` y `test-wx-fault` en QEMU `virt` |
 | Una cell no frena el scheduler ni toca hardware de la CPU | x86_64: anillo 3 (sin `cli`, sin puertos fuera de `IoPorts`). ARM64: `SCTLR_EL1.UMA` = 0 (no enmascara IRQ), `CNTKCTL_EL1` = 0 (no toca timers), FP/SIMD deshabilitado | `dormilona` girando es terminada; `caos` |
 | Un dispositivo solo hace DMA a los objetos que el kernel creó para él (x86_64, con VT-d) | Un dominio del IOMMU por dispositivo, con los objetos de DMA que el kernel le asigna al entregárselos a su driver (la dirección física es la de DMA); el dominio guarda una referencia, así que un objeto no se libera mientras el dispositivo lo alcance, y al soltarlo se quita del dominio y se vacía la IOTLB antes de liberarlo. La DMAR de ACPI se lee con `kcore::acpi`, que no confía en el firmware | Lean: `IommuModel.dma_only_own`, `run_dma_only_own` (nunca el kernel, un marco libre, uno de una cell, uno de `mem_create` ni uno de otro dispositivo; 4 mutaciones la rompen). Kani: `entries_any`, `index_any` (formato de las tablas de VT-d), `rsdp_any`, `table_any`, `next_item_any`, `endpoint_any`. Fuzz `acpi`. QEMU (`intel-iommu` y `edu`): el DMA entre sus objetos funciona, leer y escribir memoria del kernel queda bloqueado (con el fallo registrado), un objeto soltado deja de alcanzarse y sus marcos vuelven (6 mutaciones lo rompen) |
+| Un dispositivo no dispara interrupciones: solo el IOAPIC, con los vectores de sus líneas (x86_64, con remapeo de interrupciones de VT-d) | Remapeo prendido con `CFI` apagado (el formato compatible, que trae el vector en el mensaje, se bloquea); la tabla solo tiene una entrada por línea del IOAPIC, con el IOAPIC como único origen (`SVT`), y el IOAPIC manda mensajes remapeables. Las invalidaciones van por la cola de invalidación | Lean: `IntRemapModel.only_ioapic`, `device_silent`, `vector_in_range` (nunca una excepción ni el vector de las syscalls; 4 mutaciones las rompen). Kani: `irte_any`, `ioapic_remapped_any`. QEMU (`intremap=on`): un índice sin entrada queda bloqueado, la MSI de `edu` con el índice de una línea del IOAPIC queda bloqueada por el origen, y el arranque completo recibe las interrupciones del IOAPIC por la tabla (3 mutaciones lo rompen) |
 | Nadie fabrica ni amplía capacidades | Handles con generación; derechos que solo se atenúan; `GRANT` para moverlas | Lean: `no_forging`, `run_no_amplification`, `send_requires_grant`, `stale_handle_never_revives`; Kani sobre `kcore`; `intruso` |
 | Una interrupción va solo al driver de su línea, no satura la CPU y no se pierde | Una línea, un dueño (`IrqClaims`); la capacidad `Irq` sin `GRANT` ni `DUPLICATE`; el kernel enmascara al entregar y solo `irq_ack` con `CONTROL` desenmascara; al morir el dueño la línea queda enmascarada | Lean: `IrqModel.no_storm`, `no_lost_irq`, `ack_needs_owner`, `unowned_silent`, `claim_exclusive` (4 mutaciones las rompen); Kani: `claims_exclusive`, `intx_any`; `virtcon` intenta copiar y mandar su `Irq`; `intruso`: `irq_ack` sin capacidad, de un canal y de una memoria; ktest y los tests de migración y almacén exigen interrupciones reales |
 | Una cell solo toca el hardware que se le dio | `IoPorts` con desplazamientos relativos al rango; sin acceso a puertos fuera de él. En ARM64 el kernel asigna él mismo los BAR de E/S, y el acceso pasa por la ventana de E/S mapeada | `intruso`: puertos sin capacidad, con objetos de otro tipo. Kani: `io_ranges_disjoint` (dos rangos asignados nunca se solapan y caben en la ventana) y `pio_access_in_range` (el acceso cae entero en el rango y en la ventana) |
@@ -101,11 +102,17 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
      En hardware real todo dispositivo pasa por el IOMMU; la prueba usa el
      dispositivo `edu`, que sí pasa. *Mitigación futura*: drivers virtio
      modernos con `VIRTIO_F_ACCESS_PLATFORM`.
-   * **Sin remapeo de interrupciones**: sin él, una escritura por DMA en el
-     rango de MSI (`0xFEE00000`) se interpreta como interrupción y no pasa
-     por las tablas del dominio. Un driver podría disparar interrupciones de
-     otros. *Mitigación futura*: prender el remapeo de interrupciones de
-     VT-d.
+   * **Interrupciones**: *resuelto donde la unidad tiene remapeo de
+     interrupciones* (ver la tabla de arriba). Una escritura en el rango de
+     MSI (`0xFEE00000`) es una interrupción y no pasa por las tablas del
+     dominio: sin remapeo, el dispositivo de un driver podía disparar
+     cualquier vector (una excepción, que tira el kernel; `0x80`, una
+     syscall falsa; la línea de otro driver). Si la unidad no tiene
+     remapeo, o la DMAR no dice el origen del IOAPIC, el kernel lo avisa y
+     sigue sin él. En QEMU, dos partes no se pueden probar: su IOMMU no
+     implementa `CFI` (deja pasar siempre el formato compatible) y el DMA
+     de `edu` no lleva origen (no se verifica `SVT` en esas escrituras); la
+     verificación de origen se prueba con la MSI de `edu`.
    * **RMRR y puentes**: el kernel no lee las regiones RMRR (memoria que el
      firmware pide para USB o gráficos), así que esos dispositivos quedan
      sin DMA al prender el IOMMU, y toma de cada unidad solo los

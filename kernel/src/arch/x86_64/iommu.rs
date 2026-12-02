@@ -9,7 +9,18 @@
 //! dominio del dispositivo ([`attach`]) con la dirección física como dirección
 //! de DMA, así el driver no cambia. El dominio guarda una referencia al
 //! objeto: sus marcos no se liberan mientras el dispositivo los alcance
-//! (`inDom` en el modelo). El kernel nunca quita objetos de un dominio.
+//! (`inDom` en el modelo). Cuando solo el dominio lo referencia (su driver
+//! terminó), [`reclaim`] lo quita, vacía la IOTLB y recién ahí lo libera.
+//!
+//! **Interrupciones** (`verification/lean/Nsos/IntRemap.lean`): una escritura
+//! de un dispositivo en `0xFEE00000` es una interrupción, no DMA, y no pasa
+//! por las tablas del dominio. Con el remapeo prendido, el formato
+//! compatible (el vector en el mensaje) queda bloqueado, y el remapeable
+//! solo vale con una entrada de la tabla de remapeo cuyo origen coincida.
+//! El kernel solo escribe entradas para las líneas del IOAPIC, con el IOAPIC
+//! de origen: ningún otro dispositivo dispara interrupciones. Las
+//! invalidaciones van por la cola de invalidación (la de las entradas de
+//! remapeo no tiene registro).
 //!
 //! El formato de las entradas está en `nsos_kcore::vtd` (Kani).
 //!
@@ -17,9 +28,11 @@
 //! - Los registros de cada unidad están en la página que dice la DMAR,
 //!   mapeada sin caché con `mm::map_mmio`; se leen y escriben con accesos
 //!   volátiles de 32 y 64 bits, como pide la especificación.
-//! - Las tablas (raíz, contexto, segundo nivel) son marcos del kernel
-//!   reservados con `pmm::alloc_frame` (en cero), accedidos por el HHDM, que
-//!   no se liberan nunca. Solo se escriben con el lock de [`IOMMU`] tomado.
+//! - Las tablas (raíz, contexto, segundo nivel, remapeo de interrupciones)
+//!   y la cola de invalidación son marcos del kernel reservados con
+//!   `pmm::alloc_frame` (en cero), accedidos por el HHDM. Solo se escriben
+//!   con el lock de [`IOMMU`] tomado; una tabla de segundo nivel o de
+//!   contexto que queda vacía se libera recién después de invalidar.
 //! - Las tablas ACPI se leen con `mm::map_mmio` y copias volátiles: el
 //!   contenido lo valida `nsos_kcore::acpi` sin confiar en él.
 
@@ -32,6 +45,7 @@ use crate::sync::IrqSpinLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 use nsos_kcore::{acpi, vtd};
 
 // Registros (VT-d 4.1, 11.4).
@@ -42,13 +56,23 @@ const GSTS: usize = 0x1c;
 const RTADDR: usize = 0x20;
 const CCMD: usize = 0x28;
 const FSTS: usize = 0x34;
+const IQT: usize = 0x88;
+const IQA: usize = 0x90;
+const IRTA: usize = 0xb8;
 
 const GCMD_TE: u32 = 1 << 31;
 const GCMD_SRTP: u32 = 1 << 30;
 const GCMD_WBF: u32 = 1 << 27;
-/// Bits de `GSTS` que reflejan algo prendido (los demás son de un disparo).
-const GSTS_PERSIST: u32 = (1 << 31) | (1 << 26) | (1 << 25) | (1 << 24) | (1 << 23);
+const GCMD_QIE: u32 = 1 << 26;
+const GCMD_IRE: u32 = 1 << 25;
+const GCMD_SIRTP: u32 = 1 << 24;
 const CAP_RWBF: u64 = 1 << 4;
+const ECAP_QI: u64 = 1 << 1;
+const ECAP_IR: u64 = 1 << 3;
+/// Entradas de la tabla de remapeo: una página (256 de 16 bytes, `S` = 7).
+const IRT_ENTRIES: u64 = 256;
+/// Descriptores de la cola de invalidación: una página (`QS` = 0).
+const QI_ENTRIES: u64 = 256;
 
 /// Una unidad de remapeo.
 struct Unit {
@@ -59,6 +83,20 @@ struct Unit {
     /// Tabla raíz (256 entradas de 16 bytes).
     root: PhysAddr,
     domains: Vec<Domain>,
+    /// Lo que el kernel tiene prendido en `GCMD` (TE, QIE, IRE).
+    gcmd: u32,
+    /// Cola de invalidación, si la unidad la tiene y está prendida.
+    qi: Option<Qi>,
+    /// Tabla de remapeo de interrupciones, si está prendido.
+    irt: Option<PhysAddr>,
+}
+
+/// Cola de invalidación: una página de descriptores y una palabra donde el
+/// IOMMU escribe al terminar.
+struct Qi {
+    queue: PhysAddr,
+    tail: u64,
+    status: PhysAddr,
 }
 
 /// El dominio de un dispositivo: sus tablas de segundo nivel y los objetos
@@ -76,6 +114,9 @@ struct Iommu {
 }
 
 static IOMMU: IrqSpinLock<Option<Iommu>> = IrqSpinLock::new(None);
+
+/// ¿Lista la DMAR el origen de algún IOAPIC?
+static HAVE_IOAPIC: AtomicBool = AtomicBool::new(false);
 
 /// Copia `len` bytes de memoria física (tablas ACPI).
 fn read_phys(phys: u64, len: usize) -> Vec<u8> {
@@ -152,28 +193,112 @@ impl Unit {
         }
     }
 
-    /// Manda un comando de `GCMD` y espera su bit de estado.
-    fn command(&self, bit: u32, on: bool) {
-        let cur = self.r32(GSTS) & GSTS_PERSIST;
-        self.w32(GCMD, if on { cur | bit } else { cur & !bit });
+    /// Prende o apaga algo de `GCMD` (TE, QIE, IRE) y espera su estado.
+    fn command(&mut self, bit: u32, on: bool) {
+        self.gcmd = if on {
+            self.gcmd | bit
+        } else {
+            self.gcmd & !bit
+        };
+        self.w32(GCMD, self.gcmd);
         self.wait("GCMD", |u| (u.r32(GSTS) & bit != 0) == on);
+    }
+
+    /// Manda un comando de un disparo (SRTP, SIRTP) y espera su estado.
+    fn oneshot(&self, bit: u32) {
+        self.w32(GCMD, self.gcmd | bit);
+        self.wait("GCMD", |u| u.r32(GSTS) & bit != 0);
+    }
+
+    /// Manda descriptores por la cola de invalidación y espera que el IOMMU
+    /// los termine (con un descriptor de espera al final).
+    fn submit(&mut self, descs: &[(u64, u64)]) {
+        let qi = self.qi.as_ref().expect("cola de invalidación apagada");
+        let (queue, status) = (qi.queue, qi.status);
+        let mut tail = qi.tail;
+        // SAFETY: palabra de estado de la cola (ver invariantes).
+        unsafe { write_volatile(phys_to_virt(status) as *mut u32, 0) };
+        for &(lo, hi) in descs.iter().chain(&[vtd::qi_wait(status, 1)]) {
+            self.store(queue + tail * 16, lo);
+            self.store(queue + tail * 16 + 8, hi);
+            tail = (tail + 1) % QI_ENTRIES;
+        }
+        self.qi.as_mut().expect("ídem").tail = tail;
+        self.w64(IQT, tail * 16);
+        self.wait("la cola de invalidación", |u| {
+            let p = phys_to_virt(status) as *const u32;
+            if u.ecap & 1 == 0 {
+                // SAFETY: `clflush` de una dirección mapeada.
+                unsafe { core::arch::asm!("clflush [{}]", in(reg) p, options(nostack)) };
+            }
+            // SAFETY: ídem.
+            unsafe { read_volatile(p) == 1 }
+        });
     }
 
     /// Después de cambiar tablas: vacía el búfer de escritura (si la unidad
     /// lo pide), la caché de contexto y la IOTLB enteras.
-    fn invalidate(&self) {
+    fn invalidate(&mut self) {
         if self.cap & CAP_RWBF != 0 {
-            let cur = self.r32(GSTS) & GSTS_PERSIST;
-            self.w32(GCMD, cur | GCMD_WBF);
+            self.w32(GCMD, self.gcmd | GCMD_WBF);
             self.wait("WBF", |u| u.r32(GSTS) & GCMD_WBF == 0);
         }
-        // Caché de contexto, global (ICC, CIRG = 01).
+        if self.qi.is_some() {
+            self.submit(&[vtd::QI_CONTEXT_GLOBAL, vtd::QI_IOTLB_GLOBAL]);
+            return;
+        }
+        // Sin cola: por registros. Caché de contexto, global (ICC, CIRG = 01).
         self.w64(CCMD, 1 << 63 | 1 << 61);
         self.wait("CCMD", |u| u.r64(CCMD) & 1 << 63 == 0);
         // IOTLB, global (IVT, IIRG = 001), vaciando lecturas y escrituras.
         let iotlb = ((self.ecap >> 8) & 0x3ff) as usize * 16 + 8;
         self.w64(iotlb, 1 << 63 | 1 << 60 | 1 << 49 | 1 << 48);
         self.wait("IOTLB", |u| u.r64(iotlb) & 1 << 63 == 0);
+    }
+
+    /// Prende la cola de invalidación (si la unidad la tiene).
+    fn enable_qi(&mut self) {
+        if self.ecap & ECAP_QI == 0 {
+            return;
+        }
+        let queue = pmm::alloc_frame().expect("sin marcos para el IOMMU");
+        let status = pmm::alloc_frame().expect("sin marcos para el IOMMU");
+        self.w64(IQT, 0);
+        self.w64(IQA, queue); // QS = 0: 256 descriptores
+        self.qi = Some(Qi {
+            queue,
+            tail: 0,
+            status,
+        });
+        self.command(GCMD_QIE, true);
+    }
+
+    /// Prende el remapeo de interrupciones con la tabla vacía y el formato
+    /// compatible bloqueado (`CFI` apagado): desde acá, ningún dispositivo
+    /// dispara interrupciones hasta que el kernel escriba una entrada.
+    fn enable_ir(&mut self) -> bool {
+        if self.ecap & ECAP_IR == 0 || self.qi.is_none() || !HAVE_IOAPIC.load(Ordering::Relaxed) {
+            return false;
+        }
+        let irt = pmm::alloc_frame().expect("sin marcos para el IOMMU");
+        self.w64(IRTA, vtd::irta(irt, 7));
+        self.oneshot(GCMD_SIRTP);
+        self.submit(&[vtd::QI_IEC_GLOBAL]);
+        self.irt = Some(irt);
+        self.command(GCMD_IRE, true);
+        true
+    }
+
+    /// Escribe la entrada `i` de la tabla de remapeo y vacía la caché de
+    /// entradas.
+    fn set_irte(&mut self, i: u64, e: (u64, u64)) {
+        let irt = self.irt.expect("remapeo apagado");
+        assert!(i < IRT_ENTRIES);
+        // La parte alta (origen) primero: la entrada vale con el bit de
+        // presente de la baja.
+        self.store(irt + i * 16 + 8, e.1);
+        self.store(irt + i * 16, e.0);
+        self.submit(&[vtd::QI_IEC_GLOBAL]);
     }
 
     /// Escribe en memoria de tablas y la empuja a RAM si la unidad no ve la
@@ -353,6 +478,12 @@ pub fn init() {
         kprintln!("iommu: no hay (sin tabla DMAR); el DMA de los dispositivos no está restringido");
         return;
     };
+    // Sin saber el origen del IOAPIC no se pueden escribir sus entradas: el
+    // remapeo bloquearía también sus interrupciones. Se deja apagado.
+    HAVE_IOAPIC.store(
+        dmar.units.iter().any(|u| !u.ioapics.is_empty()),
+        Ordering::Relaxed,
+    );
     let mut units = Vec::new();
     for d in &dmar.units {
         let regs = mm::map_mmio(d.base, 0x1000) as usize;
@@ -363,6 +494,9 @@ pub fn init() {
             levels: 0,
             root: 0,
             domains: Vec::new(),
+            gcmd: 0,
+            qi: None,
+            irt: None,
         };
         u.cap = u.r64(CAP);
         u.ecap = u.r64(ECAP);
@@ -376,22 +510,57 @@ pub fn init() {
         u.levels = levels;
         u.root = pmm::alloc_frame().expect("sin marcos para el IOMMU");
         u.w64(RTADDR, u.root);
-        u.command(GCMD_SRTP, true);
+        u.oneshot(GCMD_SRTP);
+        u.enable_qi();
         u.invalidate();
+        let ir = u.enable_ir();
         u.command(GCMD_TE, true);
         kprintln!(
-            "iommu: VT-d en {:#x} ({} niveles{}), traducción prendida",
+            "iommu: VT-d en {:#x} ({} niveles{}), traducción prendida; remapeo de interrupciones {}",
             d.base,
             levels,
             if d.include_all {
                 ", todo el segmento"
             } else {
                 ""
+            },
+            if ir {
+                "prendido"
+            } else {
+                "no (la unidad no lo tiene o la DMAR no dice el origen del IOAPIC)"
             }
         );
+        // Las líneas del IOAPIC detrás de esta unidad: una entrada por pin,
+        // que solo acepta mensajes del IOAPIC.
+        if ir {
+            if let Some((_, src)) = d.ioapics.first() {
+                let sid = vtd::source_id(src.bus, src.dev, src.func);
+                // Al APIC del BSP (id 0), como las entradas sin remapeo.
+                let dest = 0;
+                for pin in 0..super::ioapic::pins() {
+                    let v = super::ioapic::VECTOR_BASE + pin as u8;
+                    u.set_irte(pin as u64, vtd::irte(v, dest, sid, true));
+                }
+                super::ioapic::use_remapped();
+                kprintln!(
+                    "iommu: líneas del IOAPIC remapeadas (origen {:02x}:{:02x}.{})",
+                    src.bus,
+                    src.dev,
+                    src.func
+                );
+            }
+        }
         units.push((d.base, u));
     }
     *IOMMU.lock() = Some(Iommu { dmar, units });
+}
+
+/// ¿Está prendido el remapeo de interrupciones en todas las unidades?
+pub fn remapping() -> bool {
+    IOMMU
+        .lock()
+        .as_ref()
+        .is_some_and(|i| !i.units.is_empty() && i.units.iter().all(|(_, u)| u.irt.is_some()))
 }
 
 /// ¿Hay algún IOMMU traduciendo?

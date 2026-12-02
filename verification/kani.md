@@ -46,6 +46,8 @@ casos borde.
 | `endpoint_any` | `crates/kcore/src/acpi.rs` | Leer cualquier dispositivo de un DRHD: sin pánicos, dispositivo y función en rango. |
 | `entries_any` | `crates/kcore/src/vtd.rs` | Las entradas de las tablas de VT-d (raíz, contexto, segundo nivel) tienen solo los bits pedidos: dirección alineada de 52 bits, permisos y dominio, nada en los reservados. |
 | `index_any` | `crates/kcore/src/vtd.rs` | Los índices de cada nivel caen en la tabla y reconstruyen la dirección de DMA (dos páginas distintas no comparten hoja). |
+| `irte_any` | `crates/kcore/src/vtd.rs` | Una entrada de remapeo de interrupciones es presente, de entrega fija, con el vector, destino y origen pedidos, y siempre verifica el origen entero (`SVT` = 01, `SQ` = 00); nada en los bits reservados. |
+| `ioapic_remapped_any` | `crates/kcore/src/vtd.rs` | Una entrada del IOAPIC en formato remapeable lleva el índice entero (16 bits), el bit de formato, el vector y la máscara pedidos, por nivel. |
 | `mmio_never_touches_ram` | `crates/kcore/src/platform.rs` | Si `mmio_allowed` acepta una región de dispositivo, ningún byte de las páginas que mapea el kernel cae en la RAM (dos regiones cualesquiera), y esas páginas cubren el dispositivo. |
 | `io_ranges_disjoint` | `crates/kcore/src/platform.rs` | Un paso del asignador de E/S desde cualquier estado alcanzable y con cualquier tamaño: el rango empieza en o después del primer puerto libre, el nuevo primer libre es su fin, está alineado y cabe en la ventana y en 16 bits. Por inducción, todos los rangos que entrega son disjuntos. |
 | `io_two_ranges_disjoint` | `crates/kcore/src/platform.rs` | Dos rangos seguidos con tamaños cualesquiera no se solapan (el caso concreto de la inducción). |
@@ -137,7 +139,8 @@ Cada una hace fallar la prueba indicada: no enmascarar la dirección de una
 hoja (`entries_any`), índices de 10 bits en vez de 9 (`index_any`), aceptar
 estructuras de largo 0 en la DMAR (`next_item_any`: el recorrido no
 avanza), y aceptar una tabla más larga que los bytes que hay
-(`table_any`).
+(`table_any`). Una entrada de remapeo sin verificación de origen hace fallar
+`irte_any`.
 
 ### Mutaciones del device tree y de la plataforma
 

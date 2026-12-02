@@ -41,8 +41,23 @@ const EXCEPTIONS: [&str; 32] = [
     "reservado",
 ];
 
+/// Veces que llegó cada vector (de 32 en adelante; las excepciones no se
+/// cuentan). La prueba del remapeo de interrupciones mira que un
+/// dispositivo no logre disparar ninguno.
+static COUNTS: [core::sync::atomic::AtomicU32; 256] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
+
+/// Veces que llegó el vector `v`.
+#[allow(dead_code)]
+pub fn count(v: u8) -> u32 {
+    COUNTS[v as usize].load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Atiende una interrupción. Devuelve el frame desde el que reanudar.
 pub fn dispatch(f: &mut TrapFrame, raw: *mut TrapFrame) -> *mut TrapFrame {
+    if f.vector >= 32 && f.vector < 256 {
+        COUNTS[f.vector as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     crate::trap::finish(handle(f, raw))
 }
 
