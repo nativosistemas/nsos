@@ -298,6 +298,29 @@ impl Dtb {
 #[link_section = ".requests"]
 pub static DTB: Request<Dtb> = Request::new([0xb40ddb48fb54bac7, 0x545081493f81ffb7]);
 
+/// Respuesta con el RSDP de ACPI (en x86_64: de ahí sale la tabla DMAR
+/// del IOMMU).
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+pub struct Rsdp {
+    revision: u64,
+    address: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Rsdp {
+    /// Dirección física del RSDP (desde la revisión base 3 del protocolo,
+    /// Limine la da física).
+    pub fn phys(&self) -> u64 {
+        self.address
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[used]
+#[link_section = ".requests"]
+pub static RSDP: Request<Rsdp> = Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c]);
+
 #[used]
 #[link_section = ".requests_end_marker"]
 static END_MARKER: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];

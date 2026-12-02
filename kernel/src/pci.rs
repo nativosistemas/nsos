@@ -312,6 +312,39 @@ impl Device {
         }
     }
 
+    /// Objeto `Memory` de `pages` marcos contiguos para el DMA de este
+    /// dispositivo, pagado por la cuenta del kernel y mapeado en su dominio
+    /// del IOMMU (si hay): es lo único de la RAM que el dispositivo alcanza
+    /// (`verification/lean/Nsos/Iommu.lean`, pasos `dmaCreate` y `attach`).
+    pub fn dma_obj(&self, pages: usize) -> Option<alloc::sync::Arc<crate::cell::MemObj>> {
+        let m = crate::cell::MemObj::new(pages, crate::quota::root())?;
+        crate::iommu::attach(self, &m);
+        Some(m)
+    }
+
+    /// Habilita decodificación de memoria y bus master (DMA).
+    #[cfg(target_arch = "x86_64")]
+    pub fn enable_mem_and_dma(&self) {
+        let cmd = config_read(self.bus, self.dev, self.func, 0x04);
+        config_write(self.bus, self.dev, self.func, 0x04, cmd | 0x2 | 0x4);
+    }
+
+    /// BAR `i` si es de memoria de 32 bits: (base física, tamaño).
+    #[cfg(target_arch = "x86_64")]
+    pub fn mem_bar32(&self, i: u8) -> Option<(u64, u64)> {
+        let off = 0x10 + 4 * i;
+        let bar = config_read(self.bus, self.dev, self.func, off);
+        if bar & 1 != 0 || (bar >> 1) & 3 != 0 {
+            return None;
+        }
+        config_write(self.bus, self.dev, self.func, off, 0xFFFF_FFFF);
+        let mask = config_read(self.bus, self.dev, self.func, off);
+        config_write(self.bus, self.dev, self.func, off, bar);
+        let size = (!(mask & 0xFFFF_FFF0)).wrapping_add(1) as u64;
+        let base = (bar & 0xFFFF_FFF0) as u64;
+        (base != 0 && size != 0).then_some((base, size))
+    }
+
     /// Habilita decodificación de E/S y bus master (DMA).
     pub fn enable_io_and_dma(&self) {
         let cmd = config_read(self.bus, self.dev, self.func, 0x04);

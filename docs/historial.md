@@ -524,3 +524,30 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   terminaran las primeras, y `puntual` competía con 4 y no con 6. Ahora las
   arranca un hilo del kernel (también en la demo). Con las 6, `puntual`
   corre unas 540 milésimas; sin reservas, unas 125.
+
+## IOMMU en x86_64 (VT-d) (hecho)
+
+* Modelo primero: `Nsos/Iommu.lean`. Cada dispositivo tiene un dominio con
+  los objetos que el kernel creó para él, y una IOTLB aparte.
+  `dma_only_own`: lo que el IOMMU deja pasar es un marco de un objeto creado
+  para ese dispositivo; nunca del kernel, libre, de una cell, de
+  `mem_create` ni de otro dispositivo. Cuatro mutaciones lo rompen.
+* ACPI: Limine entrega el RSDP; `kcore::acpi` lee RSDP, RSDT/XSDT y DMAR
+  sin confiar en el firmware (Kani y fuzz `acpi`). `kcore::vtd` arma las
+  entradas de las tablas de VT-d (Kani).
+* El kernel prende la traducción al arrancar con todos los dominios vacíos.
+  `pci::Device::dma_obj` crea un objeto de DMA y lo mapea en el dominio del
+  dispositivo (con la dirección física como dirección de DMA, así los
+  drivers no cambian). Al terminar una cell, los objetos que solo seguían
+  vivos por un dominio salen de él, se vacía la IOTLB y recién ahí se
+  liberan, junto con las tablas que quedaron vacías.
+* Prueba en QEMU (`intel-iommu` y el dispositivo `edu`, caso `iommu` del
+  smoke): copiar entre sus objetos funciona, leer y escribir memoria del
+  kernel queda bloqueado con el fallo registrado, y un objeto soltado deja
+  de alcanzarse. Seis mutaciones la rompen (no prender la traducción,
+  contexto en paso directo, no mapear, la hoja en otro nivel, no vaciar la
+  IOTLB al soltar, liberar sin quitar del dominio).
+* De paso: la sección `.got` quedaba después de `__kernel_end` y el kernel
+  no la mapeaba; con la imagen un poco más grande, imprimir números
+  grandes antes de cierto punto del arranque terminaba en un fallo de
+  página. Ahora va con los datos.

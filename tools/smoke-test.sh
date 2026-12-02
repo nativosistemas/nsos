@@ -74,6 +74,13 @@ fi
 VIRTCON_PATTERN="hola desde una cell" run_case boot "test-exit" 33 "ktest: .* 0 fallos" "$@"
 run_case wx-fault "test-wx-fault" 35 "escritura sin permiso" "$@"
 run_case "$SMAP" "test-smap-fault" 35 "lectura sin permiso" "$@"
+# IOMMU (x86_64): `edu` no alcanza por DMA la memoria del kernel.
+# intremap=off: sin remapeo de interrupciones (con KVM pediría
+# kernel-irqchip=split, y el kernel no lo usa).
+if [[ "$ARCH" == "x86_64" ]]; then
+    run_case iommu "test-iommu" 33 "ktest: IOMMU ok" "$@" \
+        -device intel-iommu,intremap=off -device edu
+fi
 for variant in "" --clave-distinta; do
     log="$ROOT/build/migra${variant}.log"
     # shellcheck disable=SC2086

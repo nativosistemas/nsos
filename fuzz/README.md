@@ -13,6 +13,7 @@ son de cualquier largo y el fuzzer se guía por la cobertura.
 | `msg` | Un mensaje de IPC (`Message::from_bytes`) | Lo aceptado cumple `validate`, y serializarlo da los mismos bytes |
 | `link` | Tramas del enlace entre máquinas (`crates/link`) | Sin la clave, nada se acepta. Con un atacante en el medio que cambia, repite y pierde tramas, se aceptan exactamente las intactas y en orden, con sus datos tal cual |
 | `store` | Un disco del almacén con bytes cambiados (`crates/store`) | Si monta, cada objeto está dentro del disco y coincide con su hash; escribir no entra en pánico y lo confirmado sigue ahí al volver a montar |
+| `acpi` | Tablas ACPI del firmware (`kcore::acpi`): RSDP, RSDT/XSDT, DMAR | Una tabla aceptada mide lo que dice su cabecera; la DMAR respeta los límites de unidades y dispositivos, y cada dispositivo que lista tiene unidad |
 
 ## Uso
 
@@ -29,7 +30,7 @@ tools/fuzz.sh 30 elf link      # algunos objetivos
 El corpus que se va encontrando queda en `fuzz/corpus/<objetivo>` (no se
 sube al repo; la CI lo guarda en su caché entre corridas). Las semillas
 iniciales están en `fuzz/seeds/<objetivo>`: un ELF mínimo, el device tree
-de QEMU `virt` y un mensaje válido. `link` y `store` arman sus entradas
+de QEMU `virt`, un mensaje válido y un RSDP, una XSDT y una DMAR. `link` y `store` arman sus entradas
 válidas ellos mismos.
 
 Si un objetivo falla, la entrada queda en `fuzz/artifacts/<objetivo>/` (en
@@ -53,5 +54,6 @@ código que prueba y se corrió el fuzzer desde las semillas:
 | `link` | Aceptar saltos de secuencia (`<` en vez de `!=`) | 2 s |
 | `fdt` | Indexar el valor de una propiedad sin verificar | 2 s |
 | `store` | No comparar el hash de los datos al montar | 3 s |
+| `acpi` | Indexar una estructura de la DMAR sin verificar | 2 s |
 
 (Tiempos incluyendo la compilación incremental.)
