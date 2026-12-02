@@ -20,3 +20,4 @@ import Nsos.ContractId
 import Nsos.Quota
 import Nsos.Cpu
 import Nsos.Iommu
+import Nsos.IntRemap
