@@ -502,3 +502,25 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
 * La CI corre un minuto por objetivo y guarda el corpus entre corridas.
   `caos`, el fuzzer de syscalls dentro de QEMU, ya usaba una semilla
   distinta en cada corrida.
+
+## Scheduler: sin lock para las cells sin reserva (hecho)
+
+* El scheduler tomaba el lock de la cuenta de cada hilo listo que
+  revisaba, y el del hilo que salía, aunque la cell no tuviera reserva de
+  CPU (la mayoría). Ahora la cuenta guarda una copia atómica de su reserva,
+  que solo cambia con el lock tomado: sin reserva, `cpu_in_reserve` y
+  `cpu_charge` contestan sin el lock. En QEMU sin KVM, el benchmark de IPC
+  no cambia de forma medible (con pocos hilos listos el lock es barato).
+* La reserva que vuelve al supervisor cuando muere una hija cuenta recién
+  desde el período siguiente, como en `Cpu.lean` (`left` solo baja dentro
+  de un período). Antes, una cuenta que todavía no había corrido en el
+  período lo empezaba con la reserva de la hija sumada, y la suma de lo que
+  quedaba podía pasar del tiempo que quedaba.
+* ktest `cuotas: la reserva de CPU al repartir y al morir`. Cuatro
+  mutaciones lo rompen: no actualizar la copia al repartir, al morir una
+  hija o al crear la cuenta, y no cerrar el período al recibir la reserva.
+* Las cells de la prueba se arrancaban desde el hilo idle, que solo corre
+  con la cola vacía: con las `acaparadora` girando, el resto esperaba a que
+  terminaran las primeras, y `puntual` competía con 4 y no con 6. Ahora las
+  arranca un hilo del kernel (también en la demo). Con las 6, `puntual`
+  corre unas 540 milésimas; sin reservas, unas 125.

@@ -34,6 +34,10 @@ const TESTS: &[Test] = &[
     ("ipc: extremo en su propia cola se libera", ipc_self_loop),
     ("ipc: ciclo de dos canales se libera", ipc_two_cycle),
     ("ipc: extremo alcanzable no se libera", ipc_reachable_kept),
+    (
+        "cuotas: la reserva de CPU al repartir y al morir",
+        cpu_reserve_moves,
+    ),
 ];
 
 /// Ejecuta todos los tests. Devuelve `true` si pasaron todos.
@@ -60,6 +64,65 @@ fn check(cond: bool, msg: &'static str) -> Result<(), &'static str> {
     } else {
         Err(msg)
     }
+}
+
+/// La reserva de CPU pasa de una cuenta a otra con `split` y `close`, y el
+/// scheduler la ve igual: `cpu_in_reserve` no toma el lock de una cuenta
+/// sin reserva, así que la copia que lee tiene que seguir a la cuenta (en
+/// las compilaciones de prueba, cada vez que sí toma el lock lo comprueba).
+fn cpu_reserve_moves() -> Result<(), &'static str> {
+    use crate::quota::{self, PERIOD_NS};
+    let root = quota::root();
+    let total = root.cpu_reserve();
+    let now = time::now_ns();
+    let a = root.split(0, 20).map_err(|_| "split")?;
+    let b = a.split(0, 5).map_err(|_| "split")?;
+    check(
+        a.cpu_in_reserve(now) && b.cpu_in_reserve(now),
+        "sin reserva al repartir",
+    )?;
+    let c = a.split(0, 15).map_err(|_| "split")?;
+    check(
+        !a.cpu_in_reserve(now),
+        "repartió toda su reserva y todavía tiene",
+    )?;
+    let t1 = time::now_ns();
+    b.close();
+    let t2 = time::now_ns();
+    check(a.cpu_reserve() == 5, "no volvió la reserva de la hija")?;
+    // Lo que vuelve cuenta desde el período siguiente (si `close` cayó justo
+    // en un cambio de período, no se puede saber en cuál contó).
+    if t1 / PERIOD_NS == t2 / PERIOD_NS {
+        check(
+            !a.cpu_in_reserve(t2),
+            "la reserva que volvió cuenta en este período",
+        )?;
+    }
+    check(
+        a.cpu_in_reserve(t2 + PERIOD_NS),
+        "la reserva que volvió no cuenta en el período siguiente",
+    )?;
+    check(
+        !b.cpu_in_reserve(t2 + PERIOD_NS),
+        "una cuenta muerta tiene reserva",
+    )?;
+    c.close();
+    a.close();
+    // Una cuenta que todavía no corrió en este período tampoco empieza el
+    // período con la reserva que le acaba de volver.
+    let d = root.split(0, 20).map_err(|_| "split")?;
+    let e = d.split(0, 5).map_err(|_| "split")?;
+    let t1 = time::now_ns();
+    e.close();
+    let t2 = time::now_ns();
+    if t1 / PERIOD_NS == t2 / PERIOD_NS {
+        check(
+            d.cpu_left_ns(t2) == 15 * quota::CPU_UNIT_NS,
+            "la reserva que volvió se suma a lo que queda del período",
+        )?;
+    }
+    d.close();
+    check(root.cpu_reserve() == total, "la reserva no volvió entera")
 }
 
 fn heap_basic() -> Result<(), &'static str> {
@@ -699,11 +762,20 @@ pub fn run_cells() -> bool {
     let free_before = pmm::stats().free_frames;
     let quota_before = crate::quota::root().avail();
     let kmem_before = crate::quota::root().kmem_avail();
-    if let Err(e) = crate::boot_demo_cells() {
+    // Las cells se arrancan desde un hilo del kernel, no desde este (el
+    // idle): el idle solo corre con la cola vacía, y las `acaparadora` que
+    // giran no la dejan vacía. Arrancadas desde acá, las últimas esperaban
+    // a que terminaran las primeras, y `puntual` competía con menos.
+    let result = Arc::new(crate::sync::IrqSpinLock::new(None));
+    let r = result.clone();
+    sched::spawn("arranque", move || {
+        *r.lock() = Some(crate::boot_demo_cells())
+    });
+    sched::wait_all();
+    if let Some(Err(e)) = *result.lock() {
         kprintln!("  FALLO: {}", e);
         return false;
     }
-    sched::wait_all();
     let exits = crate::cell::EXITS.lock().clone();
     let status = |n: &str| exits.iter().find(|(name, _)| name == n).map(|(_, s)| *s);
     use crate::cell::ExitStatus::*;
