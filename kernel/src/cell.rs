@@ -933,6 +933,9 @@ pub fn terminate(cell: &Cell, status: ExitStatus) {
         free_charged(&cell.account, p);
     }
     drop(core::mem::take(&mut *cell.mappings.lock()));
+    // Los objetos de DMA que solo seguían vivos por el dominio de su
+    // dispositivo (el driver era esta cell) salen del IOMMU y se liberan.
+    crate::iommu::reclaim();
     // Su pila de kernel se libera apenas termine el hilo (lo cubre la reserva
     // del kernel mientras tanto).
     cell.account.refund_kmem(CELL_KMEM);

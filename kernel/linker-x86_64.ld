@@ -55,6 +55,13 @@ SECTIONS
         KEEP(*(.requests_end_marker))
     } :data
 
+    /* La GOT (punteros que usa el código compilado, por ejemplo el de
+     * `core::fmt`) va con los datos y antes de `__kernel_end`: el kernel
+     * solo mapea hasta ahí, y suelta, el enlazador la ponía después. */
+    .got : {
+        *(.got .got.*)
+    } :data
+
     .bss : {
         *(.bss .bss.*)
         *(COMMON)

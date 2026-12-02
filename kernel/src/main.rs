@@ -15,6 +15,7 @@ mod arch;
 mod boot;
 mod cell;
 mod console;
+mod iommu;
 mod irq;
 mod ktest;
 mod mm;
@@ -92,6 +93,7 @@ extern "C" fn kmain() -> ! {
     mm::init(memmap, exec);
     arch::init_devices();
     pci::init();
+    iommu::init();
     let st = mm::pmm::stats();
     // De acá salen las cuotas de memoria de todas las cells.
     quota::init(st.free_frames as u64, mm::heap::size() as u64);
@@ -198,6 +200,16 @@ extern "C" fn kmain() -> ! {
         // Almacenamiento propio: driver virtio-blk, almacén y clientes
         // (ver docs/almacenamiento.md y tools/store-test.sh).
         let ok = ktest::run_store(mode);
+        arch::qemu_exit(if ok {
+            arch::QemuExit::Success
+        } else {
+            arch::QemuExit::Failure
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if has_flag("test-iommu") {
+        let ok = ktest::run_iommu();
         arch::qemu_exit(if ok {
             arch::QemuExit::Success
         } else {
@@ -378,7 +390,7 @@ fn boot_virtio_console(
         rights: cell::PORT_RIGHTS,
     };
     let dma = |pages| {
-        cell::MemObj::new(pages, quota::root())
+        dev.dma_obj(pages)
             .map(|m| Cap {
                 object: cell::KObject::Memory(m),
                 rights: cell::DMA_RIGHTS,

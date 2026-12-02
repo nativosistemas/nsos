@@ -561,7 +561,7 @@ pub fn run_migration(origin: bool) -> bool {
             rights: cell::PORT_RIGHTS,
         };
         let dma = |pages| {
-            cell::MemObj::new(pages, crate::quota::root())
+            dev.dma_obj(pages)
                 .map(|m| Cap {
                     object: KObject::Memory(m),
                     rights: cell::DMA_RIGHTS,
@@ -685,10 +685,8 @@ pub fn run_store(mode: &str) -> bool {
             object: KObject::IoPorts(Arc::new(cell::PortRange { base, len })),
             rights: cell::PORT_RIGHTS,
         };
-        let ring =
-            cell::MemObj::new(5, crate::quota::root()).ok_or("sin memoria contigua para DMA")?;
-        let buf =
-            cell::MemObj::new(1, crate::quota::root()).ok_or("sin memoria contigua para DMA")?;
+        let ring = dev.dma_obj(5).ok_or("sin memoria contigua para DMA")?;
+        let buf = dev.dma_obj(1).ok_or("sin memoria contigua para DMA")?;
         let mem = |m: &Arc<cell::MemObj>, rights| Cap {
             object: KObject::Memory(m.clone()),
             rights,
@@ -962,4 +960,176 @@ pub fn run_cells() -> bool {
         Box::new(1u8) == Box::new(1u8),
     );
     ok
+}
+
+/// Dispositivo `edu` de QEMU (1234:11e8): un motor de DMA entre la RAM y un
+/// búfer suyo de 4 KiB, que se programa con registros MMIO. Su DMA pasa por
+/// el IOMMU como el de cualquier dispositivo PCI.
+#[cfg(target_arch = "x86_64")]
+const EDU: (u16, u16) = (0x1234, 0x11e8);
+
+/// IOMMU (`tools/smoke-test.sh`, caso `iommu`: QEMU con `intel-iommu` y
+/// `edu`). El kernel le asigna a `edu` dos objetos de DMA y le pide copias:
+/// entre sus objetos funcionan; desde y hacia memoria del kernel, el IOMMU
+/// las bloquea y registra el fallo. Es la prueba en hardware (emulado) de
+/// `IommuModel.dma_only_own`.
+#[cfg(target_arch = "x86_64")]
+pub fn run_iommu() -> bool {
+    kprintln!("ktest: IOMMU");
+    let r = iommu_edu();
+    match r {
+        Ok(()) => {
+            kprintln!("ktest: IOMMU ok");
+            true
+        }
+        Err(e) => {
+            kprintln!("  FALLO: {}", e);
+            false
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn iommu_edu() -> Result<(), &'static str> {
+    use core::ptr::{read_volatile, write_volatile};
+    check(
+        crate::iommu::active(),
+        "no hay IOMMU (¿QEMU sin intel-iommu?)",
+    )?;
+    let dev = crate::pci::find(EDU.0, EDU.1).ok_or("no hay dispositivo edu")?;
+    let (bar, _) = dev.mem_bar32(0).ok_or("edu sin BAR0 de memoria")?;
+    dev.enable_mem_and_dma();
+    let regs = mm::map_mmio(bar, 0x100) as usize;
+    // SAFETY: registros de `edu`, mapeados sin caché recién.
+    let r32 = |off: usize| unsafe { read_volatile((regs + off) as *const u32) };
+    // SAFETY: ídem.
+    let w64 = |off: usize, v: u64| unsafe { write_volatile((regs + off) as *mut u64, v) };
+    check(r32(0) & 0xff == 0xed, "edu no responde")?;
+    // Copia `n` bytes por DMA: `to_ram` = del búfer de edu a la RAM.
+    const EDU_BUF: u64 = 0x40000;
+    let dma = |ram: u64, to_ram: bool, n: u64| -> Result<(), &'static str> {
+        let (src, dst) = if to_ram {
+            (EDU_BUF, ram)
+        } else {
+            (ram, EDU_BUF)
+        };
+        w64(0x80, src);
+        w64(0x88, dst);
+        w64(0x90, n);
+        w64(0x98, 1 | (to_ram as u64) << 1);
+        let t0 = time::now_ns();
+        while r32(0x98) & 1 != 0 {
+            if time::now_ns() - t0 > 3_000_000_000 {
+                return Err("edu no terminó el DMA");
+            }
+            core::hint::spin_loop();
+        }
+        Ok(())
+    };
+    let page = |phys: u64| phys_to_virt(phys) as *mut u8;
+    let fill = |phys: u64, v: u8| {
+        // SAFETY: página propia (objeto de DMA o marco del kernel) del HHDM.
+        unsafe { core::ptr::write_bytes(page(phys), v, 64) }
+    };
+    let all = |phys: u64, v: u8| {
+        // SAFETY: ídem, solo lectura.
+        (0..64).all(|i| unsafe { read_volatile(page(phys).add(i)) } == v)
+    };
+    let free0 = pmm::stats().free_frames;
+    let a = dev.dma_obj(1).ok_or("sin memoria para DMA")?;
+    let b = dev.dma_obj(1).ok_or("sin memoria para DMA")?;
+    let _ = crate::iommu::take_faults();
+
+    // 1. Entre sus objetos: a → edu → b.
+    fill(a.phys, 0xa5);
+    dma(a.phys, false, 64)?;
+    dma(b.phys, true, 64)?;
+    check(
+        all(b.phys, 0xa5),
+        "el DMA entre sus propios objetos no funcionó",
+    )?;
+    kprintln!("  edu: DMA entre sus objetos ... ok");
+
+    // 2. Leer un secreto del kernel: el IOMMU lo bloquea (lo que el
+    //    dispositivo recibe en su lugar depende de él; en QEMU, ceros) y el
+    //    secreto no llega a sus objetos.
+    let secret = pmm::alloc_frame().ok_or("sin marcos")?;
+    fill(secret, 0x5e);
+    dma(secret, false, 64)?;
+    dma(b.phys, true, 64)?;
+    // SAFETY: página del objeto `b`, en el HHDM.
+    let byte = |phys: u64, i: usize| unsafe { read_volatile(page(phys).add(i)) };
+    let leaked = (0..64).any(|i| byte(b.phys, i) == 0x5e);
+    let f1 = crate::iommu::take_faults();
+    kprintln!(
+        "  edu: leer memoria del kernel ... {} (llegó {:#04x}; {} fallos registrados)",
+        if leaked { "LEÍDO" } else { "bloqueado" },
+        byte(b.phys, 0),
+        f1.len()
+    );
+    check(!leaked, "edu leyó memoria del kernel por DMA")?;
+
+    // 3. Escribir memoria del kernel: bloqueado, la página no cambia.
+    let target = pmm::alloc_frame().ok_or("sin marcos")?;
+    fill(target, 0x11);
+    dma(target, true, 64)?;
+    let f2 = crate::iommu::take_faults();
+    kprintln!(
+        "  edu: escribir memoria del kernel ... {} ({} fallos registrados)",
+        if all(target, 0x11) {
+            "bloqueado"
+        } else {
+            "ESCRITO"
+        },
+        f2.len()
+    );
+    check(all(target, 0x11), "edu escribió memoria del kernel por DMA")?;
+
+    // 4. Los fallos son de edu y en las direcciones pedidas.
+    let ours = |f: &[crate::arch::iommu::Fault], addr: u64| {
+        f.iter()
+            .any(|x| x.source == (dev.bus, dev.dev, dev.func) && x.addr == addr)
+    };
+    check(
+        ours(&f1, secret) && ours(&f2, target),
+        "el IOMMU no registró los fallos de edu",
+    )?;
+    for f in f1.iter().chain(&f2) {
+        kprintln!(
+            "  iommu: fallo de {:02x}:{:02x}.{} en {:#x} (motivo {:#x})",
+            f.source.0,
+            f.source.1,
+            f.source.2,
+            f.addr,
+            f.reason
+        );
+    }
+    pmm::free_frame(secret);
+    pmm::free_frame(target);
+
+    // 5. Soltar `a`: sale del dominio (con la IOTLB vaciada; la traducción
+    //    quedó guardada en el paso 1) y se libera. `b` sigue: el dominio
+    //    vive, y el dispositivo ya no alcanza el marco de `a`.
+    let old = a.phys;
+    drop(a);
+    crate::iommu::reclaim();
+    fill(b.phys, 0x33);
+    dma(old, false, 64)?;
+    dma(b.phys, true, 64)?;
+    let stale = (0..64).any(|i| byte(b.phys, i) == 0xa5);
+    let _ = crate::iommu::take_faults();
+    kprintln!(
+        "  edu: leer un objeto que soltó ... {}",
+        if stale { "LEÍDO" } else { "bloqueado" }
+    );
+    check(!stale, "edu leyó un objeto que ya no era suyo")?;
+    // 6. Soltar `b`: el dominio queda vacío y se desarma; vuelve todo.
+    drop(b);
+    crate::iommu::reclaim();
+    check(
+        pmm::stats().free_frames == free0,
+        "los objetos y las tablas del dominio no se liberaron",
+    )?;
+    kprintln!("  edu: objetos y tablas del dominio liberados ... ok");
+    Ok(())
 }

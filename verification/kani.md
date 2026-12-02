@@ -40,6 +40,12 @@ casos borde.
 | `reg_entry_any` | `crates/kcore/src/fdt.rs` | Leer cualquier entrada de un `reg` cualquiera con cualquier cantidad de celdas: sin pánicos ni desbordes. |
 | `translate_any` | `crates/kcore/src/fdt.rs` | Traducir una región por un `ranges` cualquiera con cualquier cantidad de celdas: sin pánicos ni desbordes. |
 | `read_cells_any` | `crates/kcore/src/fdt.rs` | Leer celdas de cualquier buffer: sin pánicos; solo acepta 0 a 2 celdas que estén enteras. |
+| `rsdp_any` | `crates/kcore/src/acpi.rs` | Leer cualquier RSDP de hasta 36 bytes: sin pánicos. |
+| `table_any` | `crates/kcore/src/acpi.rs` | Validar cualquier tabla ACPI de hasta 40 bytes: sin pánicos; si se acepta, mide exactamente lo que dice su cabecera y está dentro de los bytes. |
+| `next_item_any` | `crates/kcore/src/acpi.rs` | Leer cualquier estructura de la DMAR o dispositivo de un DRHD: sin pánicos; si se acepta, está dentro y el recorrido avanza (termina). |
+| `endpoint_any` | `crates/kcore/src/acpi.rs` | Leer cualquier dispositivo de un DRHD: sin pánicos, dispositivo y función en rango. |
+| `entries_any` | `crates/kcore/src/vtd.rs` | Las entradas de las tablas de VT-d (raíz, contexto, segundo nivel) tienen solo los bits pedidos: dirección alineada de 52 bits, permisos y dominio, nada en los reservados. |
+| `index_any` | `crates/kcore/src/vtd.rs` | Los índices de cada nivel caen en la tabla y reconstruyen la dirección de DMA (dos páginas distintas no comparten hoja). |
 | `mmio_never_touches_ram` | `crates/kcore/src/platform.rs` | Si `mmio_allowed` acepta una región de dispositivo, ningún byte de las páginas que mapea el kernel cae en la RAM (dos regiones cualesquiera), y esas páginas cubren el dispositivo. |
 | `io_ranges_disjoint` | `crates/kcore/src/platform.rs` | Un paso del asignador de E/S desde cualquier estado alcanzable y con cualquier tamaño: el rango empieza en o después del primer puerto libre, el nuevo primer libre es su fin, está alineado y cabe en la ventana y en 16 bits. Por inducción, todos los rangos que entrega son disjuntos. |
 | `io_two_ranges_disjoint` | `crates/kcore/src/platform.rs` | Dos rangos seguidos con tamaños cualesquiera no se solapan (el caso concreto de la inducción). |
@@ -124,6 +130,14 @@ fallar `unmap_target_exact`.
 Reclamar una línea sin mirar si ya tiene dueño hace fallar
 `claims_exclusive`; aceptar del `interrupt-map` una SPI mayor que 987 (un
 INTID fuera de rango) hace fallar `intx_any`.
+
+### Mutaciones de ACPI y VT-d
+
+Cada una hace fallar la prueba indicada: no enmascarar la dirección de una
+hoja (`entries_any`), índices de 10 bits en vez de 9 (`index_any`), aceptar
+estructuras de largo 0 en la DMAR (`next_item_any`: el recorrido no
+avanza), y aceptar una tabla más larga que los bytes que hay
+(`table_any`).
 
 ### Mutaciones del device tree y de la plataforma
 

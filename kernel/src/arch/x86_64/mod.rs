@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod gdt;
 pub mod idt;
 pub mod ioapic;
+pub mod iommu;
 pub mod kpti;
 pub mod paging;
 pub mod port;
