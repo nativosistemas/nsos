@@ -276,14 +276,21 @@ impl Platform {
             len: r.1,
         };
         let chosen = fdt.find_path(b"/chosen");
-        // Consola: la de `stdout-path` si es un PL011; si no, el primero.
+        // Consola: la de `stdout-path` si es un PL011 (`find_path` resuelve
+        // el alias y saca las opciones, como en `serial0:115200n8`); si no,
+        // el primero habilitado. En la Raspberry Pi 4, `serial0` es el
+        // mini-UART salvo con el overlay `miniuart-bt` (el que usa el
+        // firmware UEFI de pftf), que se lo da al PL011.
         let stdout = chosen
             .and_then(|c| c.prop(b"stdout-path"))
             .and_then(|v| v.split(|&c| c == 0).next())
             .and_then(|path| fdt.find_path(path))
-            .filter(|n| n.is_compatible("arm,pl011"));
+            .filter(|n| n.is_compatible("arm,pl011") && enabled(n));
         p.uart = stdout
-            .or_else(|| fdt.find_compatible("arm,pl011"))
+            .or_else(|| {
+                fdt.nodes()
+                    .find(|n| n.is_compatible("arm,pl011") && enabled(n))
+            })
             .and_then(|n| n.reg(0))
             .map(region);
         let gic = GIC_COMPATIBLE.iter().find_map(|c| fdt.find_compatible(c));
@@ -315,6 +322,12 @@ impl Platform {
         }
         p
     }
+}
+
+/// ¿Está habilitado el nodo? (Sin `status`, o `okay`.)
+fn enabled(n: &crate::fdt::Node<'_>) -> bool {
+    n.prop(b"status")
+        .is_none_or(|v| v.split(|&c| c == 0).next() == Some(b"okay".as_slice()))
 }
 
 /// Una propiedad de una celda.
@@ -425,6 +438,69 @@ mod tests {
         for r in [p.uart, p.gicd, p.gicc, Some(pci.ecam)] {
             assert!(mmio_allowed(r.unwrap(), &ram));
         }
+    }
+
+    /// La consola de una Raspberry Pi 4: `stdout-path` con opciones
+    /// (`serial0:115200n8`) y un alias a un PL011 que no es el primero del
+    /// árbol; si no, el primero habilitado (no uno con `status = "disabled"`).
+    #[test]
+    fn pi4_console() {
+        use crate::fdt::tests::Builder;
+        let tree = |serial0: &[u8], stdout: &[u8]| {
+            Builder::new()
+                .begin("")
+                .cells("#address-cells", &[2])
+                .cells("#size-cells", &[1])
+                .begin("aliases")
+                .prop("serial0", serial0)
+                .end()
+                .begin("chosen")
+                .prop("stdout-path", stdout)
+                .end()
+                .begin("soc")
+                .cells("#address-cells", &[1])
+                .cells("#size-cells", &[1])
+                .cells("ranges", &[0x7e00_0000, 0, 0xfe00_0000, 0x0180_0000])
+                .begin("serial@7e201400")
+                .prop("compatible", b"arm,pl011\0arm,primecell\0")
+                .cells("reg", &[0x7e20_1400, 0x200])
+                .prop("status", b"disabled\0")
+                .end()
+                .begin("serial@7e201600")
+                .prop("compatible", b"arm,pl011\0arm,primecell\0")
+                .cells("reg", &[0x7e20_1600, 0x200])
+                .end()
+                .begin("serial@7e215040")
+                .prop("compatible", b"brcm,bcm2835-aux-uart\0")
+                .cells("reg", &[0x7e21_5040, 0x40])
+                .end()
+                .begin("serial@7e201000")
+                .prop("compatible", b"arm,pl011\0arm,primecell\0")
+                .cells("reg", &[0x7e20_1000, 0x200])
+                .prop("status", b"okay\0")
+                .end()
+                .end()
+                .end()
+                .build()
+        };
+        let uart = |b: &[u8]| Platform::from_fdt(&Fdt::new(b).unwrap()).uart;
+        let uart0 = Some(Region {
+            base: 0xfe20_1000,
+            len: 0x200,
+        });
+        // Con `miniuart-bt` (pftf): `serial0` es el PL011.
+        let b = tree(b"/soc/serial@7e201000\0", b"serial0:115200n8\0");
+        assert_eq!(uart(&b), uart0);
+        // Si `serial0` no es un PL011 (sin el overlay, es el mini-UART): el
+        // primer PL011 habilitado, no el deshabilitado.
+        let b = tree(b"/soc/serial@7e215040\0", b"serial0:115200n8\0");
+        assert_eq!(
+            uart(&b),
+            Some(Region {
+                base: 0xfe20_1600,
+                len: 0x200
+            })
+        );
     }
 
     #[test]

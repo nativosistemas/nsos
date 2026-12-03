@@ -104,6 +104,14 @@ jobs:
           if [ -f build/aarch64-bench.log ]; then
             tools/bench-summary.sh build/aarch64-bench.log "Benchmarks (QEMU virt, aarch64)" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+      # La SD de la Raspberry Pi 4: baja el firmware de pftf y arma la
+      # imagen. No se puede arrancar en la CI; se comprueba que el firmware
+      # está y trae lo que hace falta, y se publica su SHA-256.
+      - name: Tarjeta SD de la Raspberry Pi 4
+        run: |
+          make rpi4 2>&1 | tee rpi4.log
+          grep -o "SHA-256 del firmware sin comprobar: [0-9a-f]*" rpi4.log | tee -a "$GITHUB_STEP_SUMMARY" || true
+          test -f build/nsos-rpi4.img
 
   lean:
     runs-on: ubuntu-latest

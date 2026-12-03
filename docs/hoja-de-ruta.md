@@ -34,7 +34,9 @@ Cada hito se entrega como un PR con tests y documentación.
 En orden de prioridad según el [modelo de amenazas](amenazas.md). El detalle
 de lo ya hecho está en el [historial](historial.md).
 
-1. Raspberry Pi 4 y 5 (ver [`arm64.md`](arm64.md)).
+1. Raspberry Pi 4: probar en la placa (guía en
+   [`raspberry-pi.md`](raspberry-pi.md)) y, después, el PCIe de la Pi (USB) y
+   la Ethernet (GENET). La Pi 5 después.
 2. SSH desde una consola de nsos: consola interactiva, TCP/IP (`smoltcp`)
    en una cell, números al azar en ARM64, cliente SSH (`sunset`) en una
    cell.
