@@ -1131,5 +1131,124 @@ fn iommu_edu() -> Result<(), &'static str> {
         "los objetos y las tablas del dominio no se liberaron",
     )?;
     kprintln!("  edu: objetos y tablas del dominio liberados ... ok");
+    // El caso `iommu` del smoke corre con `intremap=on`: el remapeo tiene
+    // que estar prendido.
+    check(
+        crate::arch::iommu::remapping(),
+        "el remapeo de interrupciones no se prendió",
+    )?;
+    iommu_inject(dev, regs)?;
+    Ok(())
+}
+
+/// Remapeo de interrupciones (`IntRemapModel.device_silent`): `edu` escribe
+/// por DMA en el rango de interrupciones (`0xFEE00000`), en formato
+/// compatible con un vector cualquiera y en formato remapeable con el
+/// índice de una línea del IOAPIC. Ninguna de las dos llega a la CPU.
+#[cfg(target_arch = "x86_64")]
+fn iommu_inject(dev: crate::pci::Device, regs: usize) -> Result<(), &'static str> {
+    use crate::arch::trap::count;
+    use core::ptr::{read_volatile, write_volatile};
+    // SAFETY: registros de `edu` mapeados por `iommu_edu`.
+    let r32 = |off: usize| unsafe { read_volatile((regs + off) as *const u32) };
+    // SAFETY: ídem.
+    let w64 = |off: usize, v: u64| unsafe { write_volatile((regs + off) as *mut u64, v) };
+    const EDU_BUF: u64 = 0x40000;
+    let dma = |src: u64, dst: u64, to_ram: bool| -> Result<(), &'static str> {
+        w64(0x80, src);
+        w64(0x88, dst);
+        w64(0x90, 4);
+        w64(0x98, 1 | (to_ram as u64) << 1);
+        let t0 = time::now_ns();
+        while r32(0x98) & 1 != 0 {
+            if time::now_ns() - t0 > 3_000_000_000 {
+                return Err("edu no terminó el DMA");
+            }
+            core::hint::spin_loop();
+        }
+        Ok(())
+    };
+    // El mensaje (la palabra de datos) sale de un objeto de edu.
+    let m = dev.dma_obj(1).ok_or("sin memoria para DMA")?;
+    let send = |addr: u64, data: u32| -> Result<(), &'static str> {
+        // SAFETY: página del objeto `m`, en el HHDM.
+        unsafe { write_volatile(phys_to_virt(m.phys) as *mut u32, data) };
+        dma(m.phys, EDU_BUF, false)?;
+        dma(EDU_BUF, addr, true)?;
+        // Si la interrupción pasara, ya habría llegado: interrupciones
+        // prendidas, un tick de margen.
+        let t0 = time::now_ns();
+        while time::now_ns() - t0 < 20_000_000 {
+            core::hint::spin_loop();
+        }
+        Ok(())
+    };
+    let _ = crate::iommu::take_faults();
+
+    // 1. Formato compatible: el vector va en el mensaje (0x60, uno que
+    //    nadie usa; con 0x80 sería una syscall falsa, con 0 a 31 una
+    //    excepción).
+    //    El kernel deja `CFI` apagado, y en hardware queda bloqueada; el
+    //    IOMMU que emula QEMU no implementa `CFI` y la deja pasar siempre,
+    //    así que acá solo se informa.
+    let before = count(0x60);
+    send(0xfee0_0000, 0x60)?;
+    let got = count(0x60) - before;
+    kprintln!(
+        "  edu: interrupción en formato compatible ... {}",
+        if got == 0 {
+            "bloqueada"
+        } else {
+            "llegó (QEMU no implementa CFI; en hardware se bloquea)"
+        }
+    );
+
+    // 2. Formato remapeable con un índice sin entrada (200): el
+    //    dispositivo no elige el vector, lo dice la tabla del kernel.
+    let before = count(0x60);
+    send(0xfee0_0000 | 1 << 4 | 200 << 5, 0x60)?;
+    let got = count(0x60) - before;
+    kprintln!(
+        "  edu: interrupción con un índice sin entrada ... {}",
+        if got == 0 { "bloqueada" } else { "LLEGÓ" }
+    );
+    check(
+        got == 0,
+        "edu disparó una interrupción con un índice sin entrada",
+    )?;
+
+    // 3. Por su MSI (los mensajes llevan su origen), con el índice de la
+    //    línea 5 del IOAPIC: la entrada existe pero solo acepta mensajes
+    //    del IOAPIC. (El DMA de `edu` en QEMU no lleva origen, por eso esto
+    //    se prueba con su MSI.)
+    let pin = 5u32;
+    let v = crate::arch::ioapic::VECTOR_BASE + pin as u8;
+    check(
+        dev.program_msi(0xfee0_0000 | 1 << 4 | pin << 5, 0),
+        "edu sin MSI",
+    )?;
+    let before = count(v);
+    // Registro 0x60 de edu: levantar su interrupción (por MSI).
+    // SAFETY: registro de `edu`, mapeado.
+    unsafe { write_volatile((regs + 0x60) as *mut u32, 1) };
+    let t0 = time::now_ns();
+    while time::now_ns() - t0 < 20_000_000 {
+        core::hint::spin_loop();
+    }
+    // SAFETY: ídem (bajar la interrupción).
+    unsafe { write_volatile((regs + 0x64) as *mut u32, 1) };
+    let got = count(v) - before;
+    let f = crate::iommu::take_faults();
+    kprintln!(
+        "  edu: MSI con el índice de una línea del IOAPIC ... {} ({} fallos registrados)",
+        if got == 0 { "bloqueada" } else { "LLEGÓ" },
+        f.len()
+    );
+    check(
+        got == 0,
+        "edu disparó la interrupción de una línea del IOAPIC",
+    )?;
+    drop(m);
+    crate::iommu::reclaim();
     Ok(())
 }

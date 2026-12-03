@@ -551,3 +551,21 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   no la mapeaba; con la imagen un poco más grande, imprimir números
   grandes antes de cierto punto del arranque terminaba en un fallo de
   página. Ahora va con los datos.
+
+## Remapeo de interrupciones de VT-d (hecho)
+
+* Modelo primero: `Nsos/IntRemap.lean`. Con el formato compatible bloqueado
+  y entradas que solo aceptan al IOAPIC de origen, ningún otro dispositivo
+  dispara interrupciones, y lo que llega es un vector de las líneas (nunca
+  una excepción ni el de las syscalls). Cuatro mutaciones lo rompen.
+* Kernel: cola de invalidación (la caché de entradas de remapeo no se
+  invalida por registros), tabla de remapeo con una entrada por línea del
+  IOAPIC (origen sacado de la DMAR) y el IOAPIC en formato remapeable.
+  `kcore::vtd` arma las entradas, los descriptores y el formato del IOAPIC
+  (Kani `irte_any`, `ioapic_remapped_any`).
+* Prueba en QEMU (`intremap=on`): un índice sin entrada queda bloqueado, la
+  MSI de `edu` con el índice de una línea del IOAPIC queda bloqueada por el
+  origen, y el arranque completo (caso `boot-iommu`) recibe las
+  interrupciones de los drivers por la tabla. Tres mutaciones la rompen. El
+  IOMMU de QEMU no implementa `CFI` ni pone el origen en el DMA de `edu`:
+  esas dos partes quedan cubiertas por el modelo y Kani.

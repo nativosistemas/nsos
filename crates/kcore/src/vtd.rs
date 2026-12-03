@@ -80,6 +80,52 @@ pub fn iova_limit(levels: u8) -> u64 {
     1u64 << (12 + 9 * levels.clamp(3, 4) as u32)
 }
 
+/// Entrada de la tabla de remapeo de interrupciones (IRTE), modo xAPIC:
+/// (parte baja, parte alta). Presente, entrega fija al APIC `dest` con
+/// `vector`, por nivel si `level`, y **solo** para mensajes del origen
+/// `sid` (bus, dispositivo y función): `SVT` = 01, `SQ` = 00.
+pub fn irte(vector: u8, dest: u8, sid: u16, level: bool) -> (u64, u64) {
+    let lo = 1 | (level as u64) << 4 | (vector as u64) << 16 | (dest as u64) << 40;
+    (lo, sid as u64 | 1 << 18)
+}
+
+/// Origen (`SID`) de bus, dispositivo y función.
+pub fn source_id(bus: u8, dev: u8, func: u8) -> u16 {
+    (bus as u16) << 8 | ((dev as u16) & 0x1f) << 3 | (func as u16) & 7
+}
+
+/// Entrada de redirección del IOAPIC en formato remapeable: el mensaje
+/// lleva el índice `index` de la tabla de remapeo en vez del destino. Por
+/// nivel y activa en alto; `vector` se repite para que el EOI del APIC
+/// local llegue a la línea. (palabra baja, alta).
+pub fn ioapic_entry_remapped(vector: u8, index: u16, masked: bool) -> (u32, u32) {
+    const LEVEL: u32 = 1 << 15;
+    const MASKED: u32 = 1 << 16;
+    let lo =
+        vector as u32 | LEVEL | if masked { MASKED } else { 0 } | ((index as u32 >> 15) & 1) << 11;
+    (lo, 1 << 16 | (index as u32 & 0x7fff) << 17)
+}
+
+/// Valor de `IRTA`: dirección de la tabla de remapeo, modo xAPIC, `2^(s+1)`
+/// entradas.
+pub fn irta(table: u64, s: u8) -> u64 {
+    (table & ADDR_MASK) | (s & 0xf) as u64
+}
+
+/// Descriptor de la cola de invalidación: vaciar la caché de contexto
+/// entera.
+pub const QI_CONTEXT_GLOBAL: (u64, u64) = (0x1 | 1 << 4, 0);
+/// Descriptor: vaciar la IOTLB entera (lecturas y escrituras pendientes).
+pub const QI_IOTLB_GLOBAL: (u64, u64) = (0x2 | 1 << 4 | 1 << 6 | 1 << 7, 0);
+/// Descriptor: vaciar la caché de entradas de remapeo de interrupciones.
+pub const QI_IEC_GLOBAL: (u64, u64) = (0x4, 0);
+
+/// Descriptor de espera: cuando el IOMMU llega acá (y terminó lo anterior),
+/// escribe `data` en `status` (4 bytes, alineado).
+pub fn qi_wait(status: u64, data: u32) -> (u64, u64) {
+    (0x5 | 1 << 5 | (data as u64) << 32, status & !3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +144,20 @@ mod tests {
         assert_eq!(levels_from_cap(0b110 << 8), Some(4));
         assert_eq!(levels_from_cap(0b010 << 8), Some(3));
         assert_eq!(levels_from_cap(0), None);
+    }
+
+    #[test]
+    fn interrupts() {
+        let (lo, hi) = irte(53, 0, source_id(0xff, 0, 0), true);
+        assert_eq!(lo, 0x0035_0011);
+        assert_eq!(hi, 0xff00 | 1 << 18);
+        assert_eq!(source_id(0, 4, 0), 0x20);
+        let (lo, hi) = ioapic_entry_remapped(53, 5, true);
+        assert_eq!(lo, 53 | 1 << 15 | 1 << 16);
+        assert_eq!(hi, 1 << 16 | 5 << 17);
+        assert_eq!(ioapic_entry_remapped(48, 0x8000, false).0 >> 11 & 1, 1);
+        assert_eq!(irta(0x1234_5000, 7), 0x1234_5007);
+        assert_eq!(qi_wait(0x1000, 1), (0x1_0000_0025, 0x1000));
     }
 }
 
@@ -127,6 +187,38 @@ mod proofs {
         assert!(sl_addr(e) == a & ADDR_MASK);
         assert!(sl_present(e) == (r || w));
         assert!((e & SL_WRITE != 0) == w && (e & SL_READ != 0) == r);
+    }
+
+    /// Una entrada de remapeo tiene presente, entrega fija, el vector, el
+    /// destino y el origen pedidos, y **siempre** verifica el origen
+    /// (`SVT` = 01, `SQ` = 00: los 16 bits enteros). Nada en los bits
+    /// reservados.
+    #[kani::proof]
+    fn irte_any() {
+        let (v, d, sid, level): (u8, u8, u16, bool) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        let (lo, hi) = irte(v, d, sid, level);
+        assert!(lo & 1 == 1);
+        assert!((lo >> 5) & 7 == 0); // entrega fija
+        assert!((lo >> 15) & 1 == 0); // remapeada, no posteada
+        assert!((lo >> 16) as u8 == v && (lo >> 40) as u8 == d);
+        assert!(((lo >> 4) & 1 == 1) == level);
+        assert!(lo & !(1 | 1 << 4 | 0xff << 16 | 0xff << 40) == 0);
+        assert!(hi as u16 == sid && (hi >> 16) & 3 == 0 && (hi >> 18) & 3 == 1);
+        assert!(hi >> 20 == 0);
+    }
+
+    /// Una entrada del IOAPIC remapeable lleva el índice entero (16 bits) y
+    /// el bit de formato, por nivel, con el vector y la máscara pedidos.
+    #[kani::proof]
+    fn ioapic_remapped_any() {
+        let (v, i, m): (u8, u16, bool) = (kani::any(), kani::any(), kani::any());
+        let (lo, hi) = ioapic_entry_remapped(v, i, m);
+        assert!(hi >> 16 & 1 == 1);
+        let back = ((lo >> 11) & 1) << 15 | (hi >> 17);
+        assert!(back == i as u32);
+        assert!(lo as u8 == v && lo >> 15 & 1 == 1 && (lo >> 16 & 1 == 1) == m);
+        assert!((lo >> 8) & 7 == 0 && hi & 0xffff == 0 && lo >> 17 == 0);
     }
 
     /// Los índices caen en la tabla, y los de una dirección por debajo del

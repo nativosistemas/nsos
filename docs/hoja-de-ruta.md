@@ -34,8 +34,8 @@ Cada hito se entrega como un PR con tests y documentación.
 En orden de prioridad según el [modelo de amenazas](amenazas.md). El detalle
 de lo ya hecho está en el [historial](historial.md).
 
-1. SMMU en ARM64 (el IOMMU de x86_64 ya está) y remapeo de interrupciones
-   de VT-d.
+1. SMMU en ARM64 (el IOMMU de x86_64, con remapeo de interrupciones, ya
+   está).
 2. Raspberry Pi 4 y 5 (ver [`arm64.md`](arm64.md)), handoff y SMP.
 
 ## Riesgos

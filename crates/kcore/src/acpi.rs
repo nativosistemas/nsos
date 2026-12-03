@@ -136,6 +136,10 @@ pub struct Drhd {
     pub include_all: bool,
     /// Dispositivos que cubre (si no es `include_all`).
     pub endpoints: Vec<Endpoint>,
+    /// IOAPIC detrás de esta unidad: (identificador, su origen como bus,
+    /// dispositivo y función). Hace falta para que las entradas de
+    /// remapeo de sus líneas solo acepten mensajes de él.
+    pub ioapics: Vec<(u8, Endpoint)>,
 }
 
 /// Lo que importa de la tabla DMAR.
@@ -199,14 +203,28 @@ pub fn dmar(t: &Table) -> Option<Dmar> {
 
 /// Endpoint de un dispositivo de un DRHD (tipo 1, camino de un paso).
 pub fn endpoint(sc: &[u8]) -> Option<Endpoint> {
-    if sc.len() != 8 || u8_at(sc, 0)? != 1 {
+    scope(sc, 1).map(|(_, e)| e)
+}
+
+/// IOAPIC de un DRHD (tipo 3): su identificador y su origen.
+pub fn ioapic(sc: &[u8]) -> Option<(u8, Endpoint)> {
+    scope(sc, 3)
+}
+
+/// Dispositivo de tipo `kind` con camino de un paso: (número de
+/// enumeración, bus/dispositivo/función).
+fn scope(sc: &[u8], kind: u8) -> Option<(u8, Endpoint)> {
+    if sc.len() != 8 || u8_at(sc, 0)? != kind {
         return None;
     }
-    Some(Endpoint {
-        bus: sc[5],
-        dev: sc[6] & 0x1f,
-        func: sc[7] & 0x7,
-    })
+    Some((
+        sc[4],
+        Endpoint {
+            bus: sc[5],
+            dev: sc[6] & 0x1f,
+            func: sc[7] & 0x7,
+        },
+    ))
 }
 
 fn drhd(s: &[u8]) -> Option<Drhd> {
@@ -214,6 +232,7 @@ fn drhd(s: &[u8]) -> Option<Drhd> {
     let segment = u16_at(s, 6)?;
     let base = u64_at(s, 8)?;
     let mut endpoints = Vec::new();
+    let mut ioapics = Vec::new();
     let mut off = 16usize;
     while off < s.len() {
         let (_, sc, next) = next_item(s, off, false, 6)?;
@@ -223,6 +242,12 @@ fn drhd(s: &[u8]) -> Option<Drhd> {
             }
             endpoints.push(e);
         }
+        if let Some(a) = ioapic(sc) {
+            if ioapics.len() == MAX_ENDPOINTS {
+                return None;
+            }
+            ioapics.push(a);
+        }
         off = next;
     }
     Some(Drhd {
@@ -230,6 +255,7 @@ fn drhd(s: &[u8]) -> Option<Drhd> {
         base,
         include_all: flags & 1 != 0,
         endpoints,
+        ioapics,
     })
 }
 
@@ -313,8 +339,9 @@ mod tests {
         let mut gfx = vec![0, 0, 24, 0, 0, 0, 0, 0];
         gfx.extend(0xfed9_0000u64.to_le_bytes());
         gfx.extend([1, 8, 0, 0, 0, 0, 2, 0]);
-        let mut all = vec![0, 0, 16, 0, 1, 0, 0, 0];
+        let mut all = vec![0, 0, 24, 0, 1, 0, 0, 0];
         all.extend(0xfed9_1000u64.to_le_bytes());
+        all.extend([3, 8, 0, 0, 0, 0xff, 0, 0]); // IOAPIC 0 en ff:00.0
         body.extend(gfx);
         body.extend(all);
         let d = header(b"DMAR", &body);
@@ -322,6 +349,17 @@ mod tests {
         assert_eq!(dm.host_addr_bits, 39);
         assert_eq!(dm.unit_for(0, 2, 0).unwrap().base, 0xfed9_0000);
         assert_eq!(dm.unit_for(0, 3, 0).unwrap().base, 0xfed9_1000);
+        assert_eq!(
+            dm.units[1].ioapics,
+            [(
+                0,
+                Endpoint {
+                    bus: 0xff,
+                    dev: 0,
+                    func: 0
+                }
+            )]
+        );
         // Una suma de verificación mala invalida la tabla.
         let mut bad = d.clone();
         bad[40] ^= 1;
@@ -385,6 +423,9 @@ mod proofs {
         kani::assume(n <= 8);
         if let Some(e) = endpoint(&b[..n]) {
             assert!(e.dev < 32 && e.func < 8);
+        }
+        if let Some((_, e)) = ioapic(&b[..n]) {
+            assert!(e.dev < 32 && e.func < 8 && b[0] == 3 && n == 8);
         }
     }
 }
