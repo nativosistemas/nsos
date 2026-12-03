@@ -13,6 +13,8 @@ son de cualquier largo y el fuzzer se guía por la cobertura.
 | `msg` | Un mensaje de IPC (`Message::from_bytes`) | Lo aceptado cumple `validate`, y serializarlo da los mismos bytes |
 | `link` | Tramas del enlace entre máquinas (`crates/link`) | Sin la clave, nada se acepta. Con un atacante en el medio que cambia, repite y pierde tramas, se aceptan exactamente las intactas y en orden, con sus datos tal cual |
 | `store` | Un disco del almacén con bytes cambiados (`crates/store`) | Si monta, cada objeto está dentro del disco y coincide con su hash; escribir no entra en pánico y lo confirmado sigue ahí al volver a montar |
+| `tcpip` | Tramas de la red contra la pila de `red` (`crates/tcpip`, smoltcp), con una conexión saliente y un puerto escuchando | Lo que manda nunca pasa del MTU |
+| `frag` | Tramas partidas en pedazos para el flujo `eth` (`nsos_link::frag`), con pedazos perdidos | Cada trama que sale es una de las enviadas; las que no perdieron pedazos salen |
 | `acpi` | Tablas ACPI del firmware (`kcore::acpi`): RSDP, RSDT/XSDT, DMAR | Una tabla aceptada mide lo que dice su cabecera; la DMAR respeta los límites de unidades y dispositivos, y cada dispositivo que lista tiene unidad |
 
 ## Uso
@@ -55,5 +57,6 @@ código que prueba y se corrió el fuzzer desde las semillas:
 | `fdt` | Indexar el valor de una propiedad sin verificar | 2 s |
 | `store` | No comparar el hash de los datos al montar | 3 s |
 | `acpi` | Indexar una estructura de la DMAR sin verificar | 2 s |
+| `tcpip` | Leer un byte de más de una trama de 101 bytes o más | 3 s |
 
 (Tiempos incluyendo la compilación incremental.)

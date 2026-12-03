@@ -294,16 +294,77 @@ pub fn module(name: &str) -> Option<&'static [u8]> {
 pub fn boot_console() -> Result<(), &'static str> {
     let img = module("consola").ok_or("falta el módulo consola")?;
     let (user, kernel) = cell::channel_create(nsos_contract::protocols::terminal::ID);
-    let cap = nsos_kcore::cspace::Cap {
-        object: cell::KObject::Channel(user),
+    let cap = |e| nsos_kcore::cspace::Cap {
+        object: cell::KObject::Channel(e),
         rights: cell::ENDPOINT_RIGHTS,
     };
-    cell::spawn("consola", img, alloc::vec![cap]).map_err(|e| {
+    let mut caps = alloc::vec![cap(user)];
+    // Con red, la consola recibe el canal de pedidos de `red` (slot 2).
+    caps.extend(boot_network()?.map(cap));
+    cell::spawn("consola", img, caps).map_err(|e| {
         kprintln!("cell::spawn: {:?}", e);
         "la consola no arrancó"
     })?;
     terminal::start(kernel);
     Ok(())
+}
+
+/// Placa de red virtio.
+pub const VIRTIO_NET: (u16, u16) = (0x1AF4, 0x1000);
+
+/// Configuración IPv4 de `red`: la de la red de usuario de QEMU
+/// (10.0.2.15/24, puerta de enlace 10.0.2.2). Fija: todavía sin DHCP.
+const NET_CONFIG: [u8; 9] = [10, 0, 2, 15, 24, 10, 0, 2, 2];
+
+/// Si hay una placa virtio-net, arranca su driver (`virtnet`, tramas
+/// crudas: flujo `eth`) y la cell `red` (TCP/IP), y devuelve el extremo del
+/// cliente de su canal de pedidos (`tcp`). Sin placa, `None`.
+fn boot_network() -> Result<Option<alloc::sync::Arc<cell::Endpoint>>, &'static str> {
+    use nsos_contract::protocols::{eth, tcp};
+    use nsos_kcore::cspace::Cap;
+    let Some(dev) = pci::find(VIRTIO_NET.0, VIRTIO_NET.1) else {
+        return Ok(None);
+    };
+    let (base, len) = dev.io_bar(0).ok_or("virtio-net sin BAR0 de E/S")?;
+    dev.enable_io_and_dma();
+    let chan = |e| Cap {
+        object: cell::KObject::Channel(e),
+        rights: cell::ENDPOINT_RIGHTS,
+    };
+    let dma = |pages| {
+        dev.dma_obj(pages)
+            .map(|m| Cap {
+                object: cell::KObject::Memory(m),
+                rights: cell::DMA_RIGHTS,
+            })
+            .ok_or("sin memoria contigua para DMA")
+    };
+    let ports = Cap {
+        object: cell::KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange { base, len })),
+        rights: cell::PORT_RIGHTS,
+    };
+    let (eth_drv, eth_red) = cell::channel_create(eth::ID);
+    let (tcp_red, tcp_user) = cell::channel_create(tcp::ID);
+    let config = Cap {
+        object: cell::KObject::Memory(cell::MemObj::from_bytes(&NET_CONFIG).ok_or("sin memoria")?),
+        rights: nsos_abi::Rights::READ,
+    };
+    let virtnet = module("virtnet").ok_or("falta el módulo virtnet")?;
+    let red = module("red").ok_or("falta el módulo red")?;
+    let mut caps = alloc::vec![ports, dma(8)?, dma(5)?, chan(eth_drv)];
+    caps.extend(dev.irq_cap()); // slot 5, si la línea se pudo entregar
+    let report = |e: cell::SpawnError| {
+        kprintln!("cell::spawn: {:?}", e);
+        "la red no arrancó"
+    };
+    cell::spawn("virtnet", virtnet, caps).map_err(report)?;
+    cell::spawn(
+        "red",
+        red,
+        alloc::vec![chan(eth_red), chan(tcp_red), config],
+    )
+    .map_err(report)?;
+    Ok(Some(tcp_user))
 }
 
 /// Arranca `ping` y `pong` conectados por un canal, y la cell `intruso`.

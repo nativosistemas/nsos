@@ -102,7 +102,7 @@ además el mapa de memoria de Limine.
 * [Hoja de ruta](docs/hoja-de-ruta.md) e [historial de hitos](docs/historial.md)
 * [Almacenamiento propio](docs/almacenamiento.md)
 * [ARM64](docs/arm64.md) y [Raspberry Pi 4](docs/raspberry-pi.md)
-* [Consola interactiva](docs/consola.md)
+* [Consola interactiva](docs/consola.md) y [red](docs/red.md)
 * [Registro de `unsafe`](docs/unsafe.md)
 * [Verificación formal en Lean](verification/lean/README.md)
 * [Pruebas de Kani sobre el código Rust](verification/kani.md)

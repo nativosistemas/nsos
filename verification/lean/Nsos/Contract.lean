@@ -691,4 +691,31 @@ def terminal : Contract := ⟨0, [⟨0, .ab, 2, 0⟩, ⟨0, .ba, 1, 0⟩]⟩
 
 theorem terminal_is_stream : streamB terminal = true ∧ check terminal = none := by decide
 
+/-- `eth` (la cell `red` ↔ `virtnet`): un flujo de tramas Ethernet crudas,
+en pedazos (`nsos_link::frag`). Estado `Open` 0. Etiquetas: `Tx` 1 (pedazo
+de una trama para mandar), `Rx` 2 (pedazo de una trama que llegó), `Mac` 3
+(la MAC del dispositivo, del driver al cliente). El driver manda sin
+esperar y descarta, como con `net`; una trama con un pedazo perdido se
+descarta entera (Kani `frag::lossy_any`). -/
+def eth : Contract := ⟨0, [⟨0, .ab, 1, 0⟩, ⟨0, .ba, 2, 0⟩, ⟨0, .ba, 3, 0⟩]⟩
+
+theorem eth_is_stream : streamB eth = true ∧ check eth = none := by decide
+
+/-- `tcp` (un cliente ↔ `red`): pedir conexiones. Estados: `Ready` 0,
+`Connecting` 1. `Connect` 1 (dirección y puerto) lleva a `Connecting`;
+`red` contesta `Connected` 2 (con el extremo del cliente de un canal
+`tcp_data`) o `Refused` 3, y se vuelve a `Ready`: un pedido por vez, cota 1. -/
+def tcp : Contract := ⟨0, [⟨0, .ab, 1, 1⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩]⟩
+
+theorem tcp_check : check tcp = some 1 := by decide
+
+/-- `tcp_data` (el cliente ↔ `red`, una conexión): un flujo. `Send` 1 (bytes
+para mandar), `Recv` 2 (bytes que llegaron). `red` manda sin esperar: si
+la cola del cliente está llena, los deja en el búfer de la conexión (TCP
+frena al otro lado), así no se pierde nada. Cerrar el canal cierra la
+conexión. -/
+def tcpData : Contract := ⟨0, [⟨0, .ab, 1, 0⟩, ⟨0, .ba, 2, 0⟩]⟩
+
+theorem tcpData_is_stream : streamB tcpData = true ∧ check tcpData = none := by decide
+
 end Nsos.Contract

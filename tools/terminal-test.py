@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Prueba de la consola interactiva (cell `consola`, docs/consola.md).
+"""Prueba de la consola interactiva (cell `consola`, docs/consola.md) y de
+la red (cell `red`, docs/red.md).
 
 Arranca nsos en QEMU con `test-consola`, espera el prompt y teclea
 comandos por el puerto serie, de a un byte (como una persona: la FIFO del
@@ -7,11 +8,16 @@ UART es chica y el kernel la mira cada 10 ms). Comprueba las respuestas,
 que la edición funcione, que la salida de la consola no lleve el prefijo
 `[consola]` y que nsos termine bien después de `salir`.
 
+Red: QEMU arranca con una placa virtio-net y la red de usuario (para nsos,
+el host es 10.0.2.2). Un servidor TCP en el host contesta `eco: <línea>` y
+600 bytes más (varios segmentos), y la consola le manda una línea con `tcp`.
+
     tools/terminal-test.py            # x86_64
     ARCH=aarch64 tools/terminal-test.py
 """
 
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -34,8 +40,33 @@ def main() -> int:
         [os.path.join(ROOT, "tools", "build-image.sh"), "debug"],
         env=env, check=True, stdout=subprocess.DEVNULL,
     )
+    # Servidor de eco en el host, en un puerto libre.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    served = []
+
+    def serve():
+        conn, _ = srv.accept()
+        with conn:
+            data = b""
+            while b"\n" not in data:
+                chunk = conn.recv(256)
+                if not chunk:
+                    break
+                data += chunk
+            served.append(data)
+            # Más que un segmento: con un MSS demasiado grande, el host
+            # mandaría tramas que no entran en un mensaje y no llegarían.
+            conn.sendall(b"eco: " + data + b"." * 600 + b"fin\n")
+
+    threading.Thread(target=serve, daemon=True).start()
     q = subprocess.Popen(
-        [os.path.join(ROOT, "tools", "run-qemu.sh")],
+        [os.path.join(ROOT, "tools", "run-qemu.sh"),
+         "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,romfile="]
+        + os.environ.get("QEMU_EXTRA", "").split(),
         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -93,6 +124,11 @@ def main() -> int:
         type_(b"tiempo\r")
         expect("nsos arrancó hace".encode())
         expect(b"nsos> ")
+        type_(f"tcp 10.0.2.2 {port} hola red\r".encode())
+        expect(b"conectado")
+        got = expect(b"nsos> ")
+        if b"eco: hola red\n" + b"." * 600 + b"fin" not in got.replace(b"\r", b""):
+            raise SystemExit(f"FALLO [consola]: tcp: {got!r}")
         type_(b"xyz\r")
         expect('no conozco "xyz"'.encode())
         expect(b"nsos> ")
@@ -109,6 +145,8 @@ def main() -> int:
     sys.stdout.write(text)
     if "[consola]" in text:
         raise SystemExit("FALLO [consola]: la salida de la consola salió con prefijo")
+    if served != [b"hola red\n"]:
+        raise SystemExit(f"FALLO [consola]: el servidor recibió {served!r}")
     if status != 33:
         raise SystemExit(f"FALLO [consola]: QEMU salió con {status} (se esperaba 33)")
     print(f"OK [consola ({ARCH})]")

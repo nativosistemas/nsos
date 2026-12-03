@@ -15,6 +15,7 @@ nsos-abi = { path = "../crates/abi" }
 nsos-kcore = { path = "../crates/kcore" }
 nsos-link = { path = "../crates/link" }
 nsos-store = { path = "../crates/store" }
+nsos-tcpip = { path = "../crates/tcpip" }
 
 [workspace]
 members = ["."]
@@ -60,6 +61,20 @@ bench = false
 [[bin]]
 name = "acpi"
 path = "fuzz_targets/acpi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcpip"
+path = "fuzz_targets/tcpip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frag"
+path = "fuzz_targets/frag.rs"
 test = false
 doc = false
 bench = false

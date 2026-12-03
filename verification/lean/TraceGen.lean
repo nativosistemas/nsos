@@ -194,7 +194,8 @@ def contractTraces : GenM Unit := do
   for c in [Contract.mixed, Contract.nondet, Contract.flood, Contract.echoOld,
             Contract.echo, Contract.note, Contract.counter, Contract.handover,
             Contract.restore, Contract.storeRoot, Contract.storeObj, Contract.storeShare,
-            Contract.console, Contract.block, Contract.net, Contract.terminal] do
+            Contract.console, Contract.block, Contract.net, Contract.terminal,
+            Contract.eth, Contract.tcp, Contract.tcpData] do
     emit s!"C {c.start} {transStr c} => {checkStr c}"
     emit s!"F {c.start} {transStr c} => {Contract.streamB c}"
   for _ in [0:400] do
@@ -213,6 +214,9 @@ def contractTraces : GenM Unit := do
   emit s!"P block {Contract.block.start} {transStr Contract.block}"
   emit s!"P net {Contract.net.start} {transStr Contract.net}"
   emit s!"P terminal {Contract.terminal.start} {transStr Contract.terminal}"
+  emit s!"P eth {Contract.eth.start} {transStr Contract.eth}"
+  emit s!"P tcp {Contract.tcp.start} {transStr Contract.tcp}"
+  emit s!"P tcp_data {Contract.tcpData.start} {transStr Contract.tcpData}"
 
 def writeLines (path : String) (gen : GenM Unit) : IO Unit := do
   let (((), _), lines) ← (gen.run ⟨20261119⟩).run #[]

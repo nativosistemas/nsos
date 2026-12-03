@@ -518,7 +518,7 @@ pub fn run_bench() -> bool {
 
 /// virtio-net (PCI legacy, `1af4:1000`): la red que une las dos máquinas de
 /// la migración.
-const VIRTIO_NET: (u16, u16) = (0x1AF4, 0x1000);
+use crate::VIRTIO_NET;
 
 /// Una de las dos máquinas de la migración. El kernel descubre la placa de
 /// red y entrega sus recursos al driver `virtnet`; al `enlace` le da un canal
