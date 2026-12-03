@@ -207,7 +207,6 @@ extern "C" fn kmain() -> ! {
         });
     }
 
-    #[cfg(target_arch = "x86_64")]
     if has_flag("test-iommu") {
         let ok = ktest::run_iommu();
         arch::qemu_exit(if ok {

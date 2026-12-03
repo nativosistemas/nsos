@@ -569,3 +569,23 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   interrupciones de los drivers por la tabla. Tres mutaciones la rompen. El
   IOMMU de QEMU no implementa `CFI` ni pone el origen en el DMA de `edu`:
   esas dos partes quedan cubiertas por el modelo y Kani.
+
+## SMMUv3 en ARM64 (hecho)
+
+* El mismo diseño y el mismo modelo que VT-d (`Nsos/Iommu.lean`). El SMMU
+  sale del device tree (`arm,smmu-v3` y el `iommu-map` del controlador
+  PCI, Kani `sid_map_any`). Tabla de streams lineal con todo inválido; por
+  dispositivo, un descriptor de contexto con tablas de etapa 1 armadas con
+  el `AddressSpace` de ARM64 (el mismo codec verificado contra el modelo de
+  la MMU). `kcore::smmu` arma STE, CD y comandos (Kani `ste_any`, `cd_any`,
+  `queue_any`).
+* En ARM las MSI son escrituras en el doorbell del GIC y pasan por las
+  mismas tablas: no hace falta una tabla de remapeo aparte.
+* Prueba en QEMU (`-M virt,iommu=smmuv3` y `edu`, casos `iommu` y
+  `boot-iommu` de `make smoke-arm`): las mismas que en x86_64 más una MSI
+  al doorbell del GICv2m, bloqueada. Cuatro mutaciones la rompen (entrada
+  en paso directo, no prender el SMMU, soltar sin invalidar, mapear el
+  doorbell); la última muestra que con el doorbell mapeado la MSI sí
+  llega.
+* La Raspberry Pi 4 no tiene SMMU delante de sus dispositivos: ahí el DMA
+  sigue sin restricciones.

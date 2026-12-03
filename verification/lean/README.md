@@ -26,7 +26,7 @@ conecta con el modelo mediante **tests derivados del modelo** (ver abajo).
 | `Nsos/ContractId.lean` | El contrato de cada canal (`Sys.contract`) no cambia. |
 | `Nsos/Quota.lean` | Cuotas de memoria por supervisor: cada cell gasta solo su cuota, `cell_spawn` le pasa parte de la suya a la hija y al morir vuelve al supervisor (modelo antes del código). |
 | `Nsos/Cpu.lean` | Reservas de CPU: con las reservas sumando como mucho el período, un scheduler que le da la CPU primero a quien tiene reserva le cumple la suya a cada cell (modelo antes del código). |
-| `Nsos/Iommu.lean` | IOMMU: un dispositivo solo hace DMA a los objetos que el kernel creó para él, también con la IOTLB y al soltar objetos (modelo antes del código). |
+| `Nsos/Iommu.lean` | IOMMU: un dispositivo solo hace DMA a los objetos que el kernel creó para él, también con la IOTLB y al soltar objetos (modelo antes del código; lo implementan VT-d en x86_64 y SMMUv3 en ARM64). |
 | `Nsos/IntRemap.lean` | Remapeo de interrupciones: solo el IOAPIC dispara interrupciones, con los vectores de sus líneas (modelo antes del código). |
 | `Nsos/Examples.lean` | Escenarios evaluados al compilar (ciclos de canales, dos cells esperando, handles viejos). |
 | `TraceGen.lean` | Genera `crates/kcore/tests/data/cspace_model.trace` y `crates/contract/tests/data/contract_model.trace`. |

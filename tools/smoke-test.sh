@@ -74,19 +74,22 @@ fi
 VIRTCON_PATTERN="hola desde una cell" run_case boot "test-exit" 33 "ktest: .* 0 fallos" "$@"
 run_case wx-fault "test-wx-fault" 35 "escritura sin permiso" "$@"
 run_case "$SMAP" "test-smap-fault" 35 "lectura sin permiso" "$@"
-# IOMMU (x86_64), con remapeo de interrupciones: `edu` no alcanza por DMA
+# IOMMU, con remapeo de interrupciones en x86_64: `edu` no alcanza por DMA
 # la memoria del kernel ni dispara interrupciones (`dma_mask` para que pueda
 # escribir en 0xFEE00000). Y el arranque completo con el IOMMU: las líneas
 # del IOAPIC llegan a los drivers por la tabla de remapeo. Con KVM, el
 # remapeo pide kernel-irqchip=split.
+# En ARM64, el SMMUv3 de QEMU `virt` (las MSI pasan por sus tablas).
 if [[ "$ARCH" == "x86_64" ]]; then
     IOMMU_ARGS=(-device intel-iommu,intremap=on)
     [[ -w /dev/kvm ]] && IOMMU_ARGS=(-machine kernel-irqchip=split "${IOMMU_ARGS[@]}")
-    run_case iommu "test-iommu" 33 "ktest: IOMMU ok" "$@" \
-        "${IOMMU_ARGS[@]}" -device edu,dma_mask=0xffffffff
-    VIRTCON_PATTERN="hola desde una cell" run_case boot-iommu "test-exit" 33 \
-        "ktest: .* 0 fallos" "$@" "${IOMMU_ARGS[@]}"
+else
+    IOMMU_ARGS=(-machine iommu=smmuv3)
 fi
+run_case iommu "test-iommu" 33 "ktest: IOMMU ok" "$@" \
+    "${IOMMU_ARGS[@]}" -device edu,dma_mask=0xffffffff
+VIRTCON_PATTERN="hola desde una cell" run_case boot-iommu "test-exit" 33 \
+    "ktest: .* 0 fallos" "$@" "${IOMMU_ARGS[@]}"
 for variant in "" --clave-distinta; do
     log="$ROOT/build/migra${variant}.log"
     # shellcheck disable=SC2086

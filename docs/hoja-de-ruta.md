@@ -34,9 +34,11 @@ Cada hito se entrega como un PR con tests y documentación.
 En orden de prioridad según el [modelo de amenazas](amenazas.md). El detalle
 de lo ya hecho está en el [historial](historial.md).
 
-1. SMMU en ARM64 (el IOMMU de x86_64, con remapeo de interrupciones, ya
-   está).
-2. Raspberry Pi 4 y 5 (ver [`arm64.md`](arm64.md)), handoff y SMP.
+1. Raspberry Pi 4 y 5 (ver [`arm64.md`](arm64.md)).
+2. SSH desde una consola de nsos: consola interactiva, TCP/IP (`smoltcp`)
+   en una cell, números al azar en ARM64, cliente SSH (`sunset`) en una
+   cell.
+3. Handoff y SMP.
 
 ## Riesgos
 

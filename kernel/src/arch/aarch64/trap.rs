@@ -283,8 +283,20 @@ fn handle(f: &mut TrapFrame, raw: *mut TrapFrame) -> *mut TrapFrame {
     }
 }
 
+/// Veces que llegó cada INTID (la prueba del IOMMU mira que un dispositivo
+/// no logre disparar ninguna por MSI).
+static COUNTS: [core::sync::atomic::AtomicU32; 1024] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 1024];
+
+/// Veces que llegó la interrupción `id`.
+#[allow(dead_code)]
+pub fn count(id: u32) -> u32 {
+    COUNTS[id as usize % 1024].load(core::sync::atomic::Ordering::Relaxed)
+}
+
 fn irq(raw: *mut TrapFrame) -> *mut TrapFrame {
     let id = gic::ack();
+    COUNTS[id as usize % 1024].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     match id {
         gic::SPURIOUS => raw,
         time::TIMER_INTID => {

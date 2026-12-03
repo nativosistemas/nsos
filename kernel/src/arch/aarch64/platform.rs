@@ -91,6 +91,7 @@ pub fn discover(memmap: &Memmap) {
         }
         p.pci = ok(Some(pci.ecam), "la región ECAM de PCI").map(|_| pci);
     }
+    p.smmu = p.smmu.filter(|s| ok(Some(s.regs), "el SMMU").is_some());
     *PLATFORM.lock() = Some(p);
 }
 
