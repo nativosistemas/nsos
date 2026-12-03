@@ -6,18 +6,28 @@
 //! el prefijo `[consola]` de `debug_log`. Solo la cell que tiene este canal
 //! lee el teclado y escribe sin prefijo.
 //!
+//! Capacidad de arranque 2, si hay red: el canal de pedidos de la cell `red`
+//! (cliente del contrato `tcp`). Sin él, la consola no tiene red.
+//!
 //! Edición mínima: letras ASCII, borrar (`DEL` o `BS`) y Enter (`CR` o `LF`).
-//! Comandos: `ayuda`, `eco <texto>`, `tiempo`, `limpiar`, `salir`.
+//! Comandos: `ayuda`, `eco <texto>`, `tiempo`, `tcp <ip> <puerto> <texto>`,
+//! `limpiar`, `salir`.
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
 
-use nsos_rt::contract::protocols::terminal;
+use nsos_rt::abi::cap::signals;
+use nsos_rt::contract::protocols::{tcp, tcp_data, terminal};
 use nsos_rt::contract::{Bytes, Chan, RecvError};
-use nsos_rt::{bootstrap, clock_ns, Sys};
+use nsos_rt::{bootstrap, clock_ns, wait, wait_item, Sys};
 
 type Term = Chan<Sys, terminal::client::Open>;
+type Tcp = Chan<Sys, tcp::client::Ready>;
+type Data = Chan<Sys, tcp_data::client::Open>;
+
+/// Cuánto espera `tcp` la respuesta.
+const TCP_WAIT_NS: u64 = 3_000_000_000;
 
 /// Largo máximo de una línea.
 const LINE_MAX: usize = 120;
@@ -32,6 +42,8 @@ struct Shell {
     len: usize,
     /// El último byte fue `CR` (un `LF` justo después no es otra línea).
     after_cr: bool,
+    /// Pedidos de conexión a `red`, si hay red.
+    net: Option<Tcp>,
 }
 
 impl Shell {
@@ -109,7 +121,9 @@ impl Shell {
             b"ayuda" => {
                 self.out(
                     "comandos:\n  ayuda          esta lista\n  eco <texto>    repite el texto\n  \
-                     tiempo         hace cuánto arrancó nsos\n  limpiar        borra la pantalla\n  \
+                     tiempo         hace cuánto arrancó nsos\n  \
+                     tcp <ip> <puerto> <texto>  manda el texto por TCP y muestra la respuesta\n  \
+                     limpiar        borra la pantalla\n  \
                      salir          termina la consola\n"
                         .as_bytes(),
                 );
@@ -131,6 +145,7 @@ impl Shell {
                 ]);
                 self.out(b" s\n");
             }
+            b"tcp" => self.tcp(arg),
             b"limpiar" => {
                 self.out(b"\x1b[2J\x1b[H");
             }
@@ -148,6 +163,112 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// `tcp <ip> <puerto> <texto>`: se conecta, manda el texto (con un salto
+    /// de línea), muestra lo que llegue en unos segundos y cierra.
+    fn tcp(&mut self, arg: &[u8]) {
+        let mut words = arg.splitn(3, |&c| c == b' ');
+        let (Some(ip), Some(port), text) = (
+            words.next().and_then(parse_ip),
+            words.next().and_then(parse_port),
+            words.next().unwrap_or(&[]),
+        ) else {
+            self.out("uso: tcp <ip> <puerto> <texto>\n".as_bytes());
+            return;
+        };
+        let Some(net) = self.net.take() else {
+            self.out("no hay red\n".as_bytes());
+            return;
+        };
+        let reply = match net.send(tcp::Connect { addr: ip, port }) {
+            Ok(c) => c.recv(),
+            Err(_) => {
+                self.out("la red se fue\n".as_bytes());
+                return;
+            }
+        };
+        let data = match reply {
+            Ok(tcp::client::recv::Connecting::Connected(c, m)) => {
+                self.net = Some(c);
+                Data::attach(Sys, m.data)
+            }
+            Ok(tcp::client::recv::Connecting::Refused(c, r)) => {
+                self.net = Some(c);
+                self.out("conexión rechazada (código ".as_bytes());
+                self.out_num(r.code as u64);
+                self.out(b")\n");
+                return;
+            }
+            Err(_) => {
+                self.out("la red se fue\n".as_bytes());
+                return;
+            }
+        };
+        self.out("conectado\n".as_bytes());
+        let mut line = [0u8; LINE_MAX + 1];
+        line[..text.len()].copy_from_slice(text);
+        line[text.len()] = b'\n';
+        let Some(msg) = Bytes::new(&line[..text.len() + 1]) else {
+            return;
+        };
+        let Ok(mut data) = data.send(tcp_data::Send { data: msg }) else {
+            self.out("la conexión se cerró\n".as_bytes());
+            return;
+        };
+        // Lo que llegue, hasta que el otro lado cierre o pase el plazo.
+        let t0 = clock_ns();
+        loop {
+            let left = TCP_WAIT_NS.saturating_sub(clock_ns() - t0);
+            if left == 0 {
+                break;
+            }
+            let mut items = [wait_item(
+                data.handle(),
+                signals::READABLE | signals::PEER_CLOSED,
+            )];
+            let _ = wait(&mut items, left);
+            match data.try_recv() {
+                Ok(tcp_data::client::recv::Open::Recv(c, m)) => {
+                    self.out(m.data.as_slice());
+                    data = c;
+                }
+                Err(RecvError::Violation { chan, .. }) | Err(RecvError::WouldBlock(chan)) => {
+                    data = chan
+                }
+                // El otro lado cerró.
+                Err(RecvError::Failed(_)) => {
+                    self.out("(conexión cerrada)\n".as_bytes());
+                    return;
+                }
+            }
+        }
+        self.out("(fin del plazo; cierro)\n".as_bytes());
+    }
+}
+
+/// `a.b.c.d`.
+fn parse_ip(s: &[u8]) -> Option<[u8; 4]> {
+    let mut ip = [0u8; 4];
+    let mut parts = s.split(|&c| c == b'.');
+    for b in ip.iter_mut() {
+        *b = u8::try_from(parse_num(parts.next()?)?).ok()?;
+    }
+    parts.next().is_none().then_some(ip)
+}
+
+fn parse_port(s: &[u8]) -> Option<u16> {
+    u16::try_from(parse_num(s)?).ok().filter(|&p| p != 0)
+}
+
+fn parse_num(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 5 {
+        return None;
+    }
+    s.iter().try_fold(0u32, |n, &c| {
+        c.is_ascii_digit().then(|| n * 10 + (c - b'0') as u32)
+    })
+}
+
 fn trim(s: &[u8]) -> &[u8] {
     let a = s.iter().position(|&c| c != b' ').unwrap_or(s.len());
     let b = s.iter().rposition(|&c| c != b' ').map_or(a, |i| i + 1);
@@ -163,6 +284,7 @@ fn main() -> i32 {
         line: [0; LINE_MAX],
         len: 0,
         after_cr: false,
+        net: Tcp::open(Sys, bootstrap(2)).ok(),
     };
     if !sh.out(b"\nconsola de nsos; \"ayuda\" lista los comandos\n") || !sh.out(PROMPT) {
         return 2;

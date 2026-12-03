@@ -10,7 +10,11 @@
 //! 4. Canal con el cliente (la cell `enlace`).
 //! 5. `Irq` de su línea de interrupción, si el kernel la pudo entregar.
 //!
-//! Protocolo con el cliente: el flujo `net` (`nsos_contract::protocols`).
+//! Protocolo con el cliente: el flujo `net` (el enlace) o el flujo `eth`
+//! (la cell `red`, tramas Ethernet crudas en pedazos; ver `run_raw`), según
+//! el contrato del canal que le dieron.
+//!
+//! Con `net`:
 //! `Send` con un paquete → el driver lo manda en una trama Ethernet de
 //! difusión con EtherType `nsos_link::ETHERTYPE` (precedido por su largo,
 //! porque Ethernet rellena las tramas cortas). Cada trama recibida con ese
@@ -35,7 +39,7 @@
 use nsos_rt::abi::cap::signals;
 use nsos_rt::abi::msg::MAX_DATA;
 use nsos_rt::abi::{CapHandle, Error, Rights};
-use nsos_rt::contract::protocols::net;
+use nsos_rt::contract::protocols::{eth, net};
 use nsos_rt::contract::{Bytes, Chan, RecvError, TrySendError};
 use nsos_rt::{
     bootstrap, fence, ioport_read, ioport_write, mem_info, mem_map, println, wait, wait_item,
@@ -232,25 +236,30 @@ impl Device {
         fence();
     }
 
-    /// Manda `payload` en una trama Ethernet de difusión.
+    /// Manda `payload` en una trama Ethernet de difusión del enlace.
     fn transmit(&mut self, payload: &[u8]) -> Result<(), Error> {
+        let mut frame = [0u8; ETH_HDR + 2 + MAX_DATA];
+        frame[..6].copy_from_slice(&[0xff; 6]);
+        frame[6..12].copy_from_slice(&self.mac);
+        frame[12..14].copy_from_slice(&ETHERTYPE.to_be_bytes());
+        frame[14..16].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        let n = payload.len().min(MAX_DATA);
+        frame[16..16 + n].copy_from_slice(&payload[..n]);
+        self.transmit_frame(&frame[..16 + n])
+    }
+
+    /// Manda una trama Ethernet entera (sin el FCS), rellenada a 60 bytes.
+    fn transmit_frame(&mut self, eth: &[u8]) -> Result<(), Error> {
         let off = RX_BUFS * BUF_SIZE;
-        let total = NET_HDR + ETH_HDR + 2 + payload.len();
         // Ethernet: 60 bytes como mínimo (sin el FCS).
-        let frame_len = total.max(NET_HDR + 60);
-        if frame_len > BUF_SIZE {
+        let frame_len = (NET_HDR + eth.len()).max(NET_HDR + 60);
+        if frame_len > BUF_SIZE || eth.len() < ETH_HDR {
             return Err(Error::InvalidArgs);
         }
         for i in 0..frame_len {
             self.buf.write_u8(off + i, 0);
         }
-        let mut hdr = [0u8; ETH_HDR + 2];
-        hdr[..6].copy_from_slice(&[0xff; 6]);
-        hdr[6..12].copy_from_slice(&self.mac);
-        hdr[12..14].copy_from_slice(&ETHERTYPE.to_be_bytes());
-        hdr[14..16].copy_from_slice(&(payload.len() as u16).to_le_bytes());
-        self.buf.write_bytes(off + NET_HDR, &hdr);
-        self.buf.write_bytes(off + NET_HDR + hdr.len(), payload);
+        self.buf.write_bytes(off + NET_HDR, eth);
         let q = &mut self.tx;
         let desc = q.base;
         self.ring.write_u64(desc, self.buf_phys + off as u64);
@@ -277,8 +286,9 @@ impl Device {
         Err(Error::TimedOut)
     }
 
-    /// Si llegó una trama, la entrega a `deliver` (solo las del enlace) y
-    /// devuelve el búfer al dispositivo. `Ok(false)` si no había nada.
+    /// Si llegó una trama, la entrega entera (sin la cabecera virtio) a
+    /// `deliver` y devuelve el búfer al dispositivo. `Ok(false)` si no había
+    /// nada.
     fn poll_rx(
         &mut self,
         mut deliver: impl FnMut(&[u8]) -> Result<(), Error>,
@@ -303,18 +313,22 @@ impl Device {
         }
         self.post_rx(id as u16);
         self.reg_w(REG_QUEUE_NOTIFY, 2, RX_QUEUE as u32)?;
-        let eth = &frame[..len];
-        if eth.len() >= NET_HDR + ETH_HDR + 2
-            && eth[NET_HDR + 12..NET_HDR + 14] == ETHERTYPE.to_be_bytes()
-        {
-            let start = NET_HDR + ETH_HDR + 2;
-            let n = u16::from_le_bytes([eth[start - 2], eth[start - 1]]) as usize;
-            if n <= MAX_DATA && start + n <= eth.len() {
-                deliver(&eth[start..start + n])?;
-            }
+        if len >= NET_HDR + ETH_HDR {
+            deliver(&frame[NET_HDR..len])?;
         }
         Ok(true)
     }
+}
+
+/// Lo que lleva una trama del enlace (EtherType propio, precedido por su
+/// largo), si lo es.
+fn link_payload(eth: &[u8]) -> Option<&[u8]> {
+    if eth.len() < ETH_HDR + 2 || eth[12..14] != ETHERTYPE.to_be_bytes() {
+        return None;
+    }
+    let n = u16::from_le_bytes([eth[ETH_HDR], eth[ETH_HDR + 1]]) as usize;
+    eth.get(ETH_HDR + 2..ETH_HDR + 2 + n)
+        .filter(|p| p.len() <= MAX_DATA)
 }
 
 fn empty_queue() -> Queue {
@@ -355,7 +369,10 @@ fn run(dev: &mut Device, client: Client) -> Result<(), Error> {
         // enlace no lee (o alguien inunda la red), la trama se descarta como
         // en una placa con el anillo lleno, en vez de quedar los dos
         // bloqueados esperándose (`Contract.stream_unbounded`).
-        while dev.poll_rx(|p| {
+        while dev.poll_rx(|eth| {
+            let Some(p) = link_payload(eth) else {
+                return Ok(()); // el resto del tráfico se descarta
+            };
             let c = client.take().ok_or(Error::PeerClosed)?;
             let packet = Bytes::new(p).ok_or(Error::InvalidArgs)?;
             client = Some(match c.try_send(net::Recv { packet }) {
@@ -392,12 +409,107 @@ fn run(dev: &mut Device, client: Client) -> Result<(), Error> {
     }
 }
 
+type Raw = Chan<Sys, eth::server::Open>;
+
+/// Modo crudo (flujo `eth`, la cell `red`): tramas Ethernet enteras (hasta
+/// `frag::FRAME_MAX` bytes) en pedazos (`nsos_link::frag`). Lo que llega se
+/// entrega sin esperar, como en el modo del enlace: si la cola de `red` se
+/// llena a mitad de una trama, se pierde el resto y `red` la descarta.
+fn run_raw(dev: &mut Device, client: Raw) -> Result<(), Error> {
+    use nsos_link::frag;
+    let mut out = frag::Reassembly::<{ frag::FRAME_MAX }>::new();
+    let mut tag = 0u16;
+    let mut client = Some(match client.try_send(eth::Mac { mac: dev.mac }) {
+        Ok(c) => c,
+        Err(TrySendError::Full(c)) => c,
+        Err(TrySendError::Failed(e)) => return Err(e),
+    });
+    let (mut dropped, mut big) = (0u64, 0u64);
+    loop {
+        let mut idle = true;
+        let c = client.take().ok_or(Error::PeerClosed)?;
+        client = Some(match c.try_recv() {
+            Ok(eth::server::recv::Open::Tx(c, f)) => {
+                if let Some(frame) = out.push(f.part, f.tag, f.frame.as_slice()) {
+                    // Una trama inválida (más corta que la cabecera) se descarta.
+                    let _ = dev.transmit_frame(frame);
+                }
+                idle = false;
+                c
+            }
+            Err(RecvError::Violation { chan, label }) => {
+                println!("virtnet: mensaje fuera de protocolo {}", label);
+                chan
+            }
+            Err(RecvError::WouldBlock(c)) => c,
+            Err(RecvError::Failed(Error::PeerClosed)) => return Ok(()),
+            Err(RecvError::Failed(e)) => return Err(e),
+        });
+        while dev.poll_rx(|f| {
+            if f.len() > frag::FRAME_MAX {
+                big += 1;
+                if big.is_power_of_two() {
+                    println!(
+                        "virtnet: descarté {} tramas de más de {} bytes",
+                        big,
+                        frag::FRAME_MAX
+                    );
+                }
+                return Ok(());
+            }
+            tag = tag.wrapping_add(1);
+            for (part, piece) in frag::pieces(f) {
+                let frame = Bytes::new(piece).ok_or(Error::InvalidArgs)?;
+                let c = client.take().ok_or(Error::PeerClosed)?;
+                match c.try_send(eth::Rx { part, tag, frame }) {
+                    Ok(c) => client = Some(c),
+                    Err(TrySendError::Full(c)) => {
+                        // El resto de la trama no sirve: `red` la descarta.
+                        client = Some(c);
+                        dropped += 1;
+                        if dropped.is_power_of_two() {
+                            println!("virtnet: la red no lee; descarté {} tramas", dropped);
+                        }
+                        break;
+                    }
+                    Err(TrySendError::Failed(e)) => return Err(e),
+                }
+            }
+            Ok(())
+        })? {
+            idle = false;
+        }
+        if idle && dev.irq.present() {
+            let h = client.as_ref().ok_or(Error::PeerClosed)?.handle();
+            let mut items = [
+                wait_item(h, signals::READABLE | signals::PEER_CLOSED),
+                dev.irq.item(),
+            ];
+            if wait(&mut items, IRQ_TIMEOUT_NS).is_ok()
+                && items[1].observed & signals::IRQ_PENDING != 0
+            {
+                dev.irq.count += 1;
+                dev.irq_done()?;
+            }
+        } else if idle {
+            yield_now();
+        }
+    }
+}
+
 nsos_rt::entry!(main);
 
 fn main() -> i32 {
-    let Ok(client) = Client::open(Sys, bootstrap(4)) else {
-        println!("virtnet: la capacidad del cliente no es un canal");
-        return 1;
+    // El cliente decide el modo: el enlace (`net`) o tramas crudas (`eth`).
+    let (link, raw) = match Client::open(Sys, bootstrap(4)) {
+        Ok(c) => (Some(c), None),
+        Err(_) => match Raw::open(Sys, bootstrap(4)) {
+            Ok(c) => (None, Some(c)),
+            Err(_) => {
+                println!("virtnet: la capacidad del cliente no es un canal net ni eth");
+                return 1;
+            }
+        },
     };
     let irq = DevIrq::from_bootstrap(5);
     let mut dev = match Device::init(bootstrap(1), bootstrap(2), bootstrap(3), irq) {
@@ -407,7 +519,12 @@ fn main() -> i32 {
             return 2;
         }
     };
-    match run(&mut dev, client) {
+    let r = match (link, raw) {
+        (Some(c), _) => run(&mut dev, c),
+        (_, Some(c)) => run_raw(&mut dev, c),
+        _ => Ok(()),
+    };
+    match r {
         Ok(()) => {
             println!("virtnet: termino ({} interrupciones)", dev.irq.count);
             0

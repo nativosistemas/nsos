@@ -31,6 +31,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod frag;
 pub mod sha256;
 
 use sha256::{ct_eq, hmac};

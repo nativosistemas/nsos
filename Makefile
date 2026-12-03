@@ -63,7 +63,7 @@ smoke-arm:
 lint:
 	cargo fmt --check
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
-	cargo clippy -p nsos-abi -p nsos-kcore -p nsos-link -p nsos-store -p nsos-contract --all-targets -- -D warnings
+	cargo clippy -p nsos-abi -p nsos-kcore -p nsos-link -p nsos-store -p nsos-contract -p nsos-tcpip --all-targets -- -D warnings
 	cargo clippy -p nsos-kernel --target x86_64-unknown-none -- -D warnings
 	cargo clippy -p nsos-kernel --target aarch64-unknown-none-softfloat -- -D warnings
 	RUSTFLAGS="-C relocation-model=static" cargo clippy --target x86_64-unknown-none \

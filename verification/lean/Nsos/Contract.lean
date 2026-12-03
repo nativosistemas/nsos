@@ -691,10 +691,12 @@ def terminal : Contract := ⟨0, [⟨0, .ab, 2, 0⟩, ⟨0, .ba, 1, 0⟩]⟩
 
 theorem terminal_is_stream : streamB terminal = true ∧ check terminal = none := by decide
 
-/-- `eth` (la cell `red` ↔ `virtnet`): un flujo de tramas Ethernet crudas.
-Estado `Open` 0. Etiquetas: `Tx` 1 (trama para mandar), `Rx` 2 (trama que
-llegó), `Mac` 3 (la MAC del dispositivo, del driver al cliente). El driver
-manda sin esperar y descarta, como con `net`. -/
+/-- `eth` (la cell `red` ↔ `virtnet`): un flujo de tramas Ethernet crudas,
+en pedazos (`nsos_link::frag`). Estado `Open` 0. Etiquetas: `Tx` 1 (pedazo
+de una trama para mandar), `Rx` 2 (pedazo de una trama que llegó), `Mac` 3
+(la MAC del dispositivo, del driver al cliente). El driver manda sin
+esperar y descarta, como con `net`; una trama con un pedazo perdido se
+descarta entera (Kani `frag::lossy_any`). -/
 def eth : Contract := ⟨0, [⟨0, .ab, 1, 0⟩, ⟨0, .ba, 2, 0⟩, ⟨0, .ba, 3, 0⟩]⟩
 
 theorem eth_is_stream : streamB eth = true ∧ check eth = none := by decide

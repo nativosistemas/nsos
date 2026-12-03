@@ -1,0 +1,17 @@
+[package]
+name = "cell-red"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "red"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+nsos-rt = { path = "../rt" }
+nsos-tcpip = { path = "../../crates/tcpip" }
+nsos-link = { path = "../../crates/link" }

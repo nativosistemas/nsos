@@ -7,7 +7,7 @@ members = ["crates/*", "kernel", "cells/*"]
 exclude = ["fuzz"]
 # El kernel solo compila para `x86_64-unknown-none`; `cargo test` en el host
 # se limita a las crates portables.
-default-members = ["crates/abi", "crates/kcore", "crates/link", "crates/store", "crates/contract"]
+default-members = ["crates/abi", "crates/kcore", "crates/link", "crates/store", "crates/contract", "crates/tcpip"]
 
 [workspace.package]
 version = "0.1.0"

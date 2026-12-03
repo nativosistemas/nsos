@@ -629,3 +629,21 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   QEMU muerto con `kill -9`, y a veces la última línea quedaba cortada
   («versión 13» de «versión 1313»); con KVM la prueba falló así una vez.
   Ahora solo cuenta líneas completas (terminadas en `\r`).
+
+## TCP/IP en una cell (hecho)
+
+* Segundo paso hacia SSH. Modelo primero: contratos `eth` y `tcp_data`
+  (flujos) y `tcp` (un pedido por vez, cota 1) en `Contract.lean`.
+* `virtnet` gana un modo crudo (flujo `eth`), elegido por el contrato del
+  canal de su cliente. Las tramas viajan en pedazos con número y etiqueta
+  (`nsos_link::frag`): la primera versión solo marcaba primero y último, y
+  la prueba unitaria mostró que perder un pedazo del medio armaba una trama
+  corrupta; la segunda, solo con número, Kani mostró que podía pegar el
+  principio de una trama al final de la siguiente. Con número y etiqueta,
+  `lossy_any` pasa y las dos mutaciones la rompen.
+* Al principio las tramas eran de 224 bytes (un mensaje), confiando en el
+  MSS que anuncia la pila; la prueba mostró que la red de usuario de QEMU
+  no lo respeta y manda segmentos de 618 bytes. Por eso los pedazos.
+* Cell `red` (pila de `crates/tcpip`, smoltcp sin heap): conexiones
+  salientes, manda a sus clientes sin esperar y sin perder. Comando `tcp` en
+  la consola. Ver [red.md](red.md).

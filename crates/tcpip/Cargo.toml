@@ -1,0 +1,10 @@
+[package]
+name = "nsos-tcpip"
+description = "Pila TCP/IPv4 de la cell red sobre smoltcp, con tramas chicas y sin heap (testeable en el host)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+smoltcp = { version = "=0.14.0", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp"] }

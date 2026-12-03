@@ -436,21 +436,31 @@ contract! {
 
 contract! {
     /// La cell `red` ↔ el driver `virtnet`: tramas Ethernet crudas (un
-    /// flujo). Las tramas van sin el FCS y como mucho de 224 bytes (lo que
-    /// entra en un mensaje); el driver descarta las más grandes. Al empezar,
-    /// el driver manda la MAC del dispositivo. El driver nunca espera al
-    /// mandar: si la cola de `red` está llena, descarta (`Contract.eth`).
+    /// flujo). Las tramas van sin el FCS, de hasta 1514 bytes, en pedazos
+    /// que entran en un mensaje (`nsos_link::frag`: número de pedazo,
+    /// etiqueta de la trama). Al empezar, el driver manda la MAC del
+    /// dispositivo. El driver nunca espera al mandar: si la cola de `red`
+    /// está llena, el pedazo se pierde y `red` descarta la trama entera
+    /// (`Contract.eth`).
     pub stream eth {
         messages {
-            /// Trama para mandar.
+            /// Un pedazo de una trama para mandar.
             Tx(1) {
-                /// La trama (cabecera Ethernet incluida).
-                frame: Bytes<224>,
+                /// Número de pedazo y `frag::LAST`.
+                part: u8,
+                /// Etiqueta de la trama.
+                tag: u16,
+                /// Los bytes (cabecera Ethernet incluida, en el primero).
+                frame: Bytes<221>,
             },
-            /// Trama que llegó.
+            /// Un pedazo de una trama que llegó.
             Rx(2) {
-                /// La trama (cabecera Ethernet incluida).
-                frame: Bytes<224>,
+                /// Número de pedazo y `frag::LAST`.
+                part: u8,
+                /// Etiqueta de la trama.
+                tag: u16,
+                /// Los bytes.
+                frame: Bytes<221>,
             },
             /// La MAC del dispositivo.
             Mac(3) {

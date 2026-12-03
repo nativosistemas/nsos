@@ -52,6 +52,8 @@ casos borde.
 | `cd_any` | `crates/kcore/src/smmu.rs` | Un descriptor de contexto: válido, 48 bits, gránulo de 4 KiB, aborta y registra los fallos, sin `TTB1`, sin actualizar bits de acceso, con el ASID y la raíz pedidos. |
 | `queue_any` | `crates/kcore/src/smmu.rs` | Las colas del SMMU, en cualquier estado posible: nunca llenas y vacías a la vez, y avanzar el productor de una cola no llena la deja no vacía. |
 | `sid_map_any` | `crates/kcore/src/platform.rs` | Con cualquier `iommu-map` y cualquier identificador PCI: sin pánicos ni desbordes, y el stream está dentro del rango de la entrada. |
+| `lossy_any` | `crates/link/src/frag.rs` | Tramas en pedazos por un canal que pierde pedazos cualesquiera (dos tramas cualesquiera de hasta 6 bytes en pedazos de 2): cada trama que sale es exactamente una de las enviadas, y la que no perdió pedazos sale. |
+| `roundtrip_any` | `crates/link/src/frag.rs` | Partir una trama cualquiera y armarla devuelve la misma trama, con la cantidad justa de pedazos. |
 | `mmio_never_touches_ram` | `crates/kcore/src/platform.rs` | Si `mmio_allowed` acepta una región de dispositivo, ningún byte de las páginas que mapea el kernel cae en la RAM (dos regiones cualesquiera), y esas páginas cubren el dispositivo. |
 | `io_ranges_disjoint` | `crates/kcore/src/platform.rs` | Un paso del asignador de E/S desde cualquier estado alcanzable y con cualquier tamaño: el rango empieza en o después del primer puerto libre, el nuevo primer libre es su fin, está alineado y cabe en la ventana y en 16 bits. Por inducción, todos los rangos que entrega son disjuntos. |
 | `io_two_ranges_disjoint` | `crates/kcore/src/platform.rs` | Dos rangos seguidos con tamaños cualesquiera no se solapan (el caso concreto de la inducción). |
@@ -147,7 +149,9 @@ avanza), y aceptar una tabla más larga que los bytes que hay
 `irte_any`. Una STE en paso directo (`ste_any`), un CD sin abortar en
 fallo (`cd_any`), «llena» sin mirar el bit de vuelta (`queue_any`) y un
 `iommu-map` que acepta el identificador justo después del rango
-(`sid_map_any`).
+(`sid_map_any`). Armar tramas sin comprobar la etiqueta o el número de pedazo
+(`lossy_any`: sin la etiqueta, el principio de una trama se pega al final
+de la siguiente; sin el número, se pierde el pedazo del medio y sale igual).
 
 ### Mutaciones del device tree y de la plataforma
 
