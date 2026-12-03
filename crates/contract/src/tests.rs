@@ -762,6 +762,7 @@ fn contract_ids_are_distinct() {
         crate::protocols::console::ID,
         block::ID,
         net::ID,
+        crate::protocols::terminal::ID,
     ];
     for (i, a) in ids.iter().enumerate() {
         assert!(*a != 0 && *a <= i64::MAX as u64, "{a:#x}");

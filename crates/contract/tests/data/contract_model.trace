@@ -32,6 +32,8 @@ C 0 0,ab,1,1 0,ab,2,2 0,ab,3,2 0,ab,5,2 1,ba,1,0 2,ba,4,0 => some 1
 F 0 0,ab,1,1 0,ab,2,2 0,ab,3,2 0,ab,5,2 1,ba,1,0 2,ba,4,0 => false
 C 0 0,ab,1,0 0,ba,2,0 => none
 F 0 0,ab,1,0 0,ba,2,0 => true
+C 0 0,ab,2,0 0,ba,1,0 => none
+F 0 0,ab,2,0 0,ba,1,0 => true
 C 0 1,ab,0,2 => some 1
 F 0 1,ab,0,2 => false
 C 1 1,ab,0,1 1,ab,0,0 0,ab,1,0 2,ba,1,1 0,ba,0,2 1,ab,0,2 => none
@@ -843,3 +845,4 @@ P store_share 0 0,ab,1,1 1,ba,2,2
 P console 0 0,ab,1,1 1,ba,2,0
 P block 0 0,ab,1,1 0,ab,2,2 0,ab,3,2 0,ab,5,2 1,ba,1,0 2,ba,4,0
 P net 0 0,ab,1,0 0,ba,2,0
+P terminal 0 0,ab,2,0 0,ba,1,0
