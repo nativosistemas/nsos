@@ -124,12 +124,23 @@ entra en Kani; lo cubren tests en el host con árboles alterados.
 * Sin ASID: el TLB local se invalida entero en cada cambio de cell (más
   lento, pero sin entradas viejas de otra cell).
 
-## Raspberry Pi (siguiente paso)
+## Raspberry Pi
+
+La guía para arrancar en una Pi 4 (armar la SD, el cable serie, el ajuste
+del firmware) está en [raspberry-pi.md](raspberry-pi.md).
 
 * **Arranque**: Limine en ARM64 necesita UEFI. Pi 4: firmware
-  [pftf/RPi4](https://github.com/pftf/RPi4); Pi 5: el port UEFI de
-  worproject. La imagen FAT que arma `ARCH=aarch64 tools/build-image.sh`
-  se copia a la tarjeta SD junto al firmware.
+  [pftf/RPi4](https://github.com/pftf/RPi4) (`make rpi4` arma la SD con él);
+  Pi 5: el port UEFI de worproject.
+* **Caché de instrucciones**: en ARM64 no es coherente con las escrituras.
+  Al cargar el código de una cell, el kernel limpia las líneas de datos
+  hasta el punto de unificación y vacía la caché de instrucciones
+  (`cpu::sync_icache`); si no, la CPU puede ejecutar lo que tenía de ese
+  marco (por ejemplo, el código de una cell anterior). QEMU no lo simula.
+* **Consola**: el PL011 de la Pi 4 está en los pines GPIO 14/15 con el
+  overlay `miniuart-bt` (el `config.txt` de pftf lo trae; `make rpi4` lo
+  agrega si falta). El kernel toma el de `stdout-path` si es un PL011, y si
+  no el primero habilitado (`status`).
 * **Dispositivos**: el kernel ya los lee del device tree. El firmware
   UEFI de la Pi tiene que entregar el DT (en pftf/RPi4: *System Table
   Selection* en *Device Tree* o *ACPI+DT*). La Pi 4 y la 5 tienen GIC-400

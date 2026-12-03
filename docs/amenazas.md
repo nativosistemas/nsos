@@ -180,7 +180,10 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
 8. **Arranque sin verificación.** Limine carga el kernel y las cells sin
    comprobar firmas; quien pueda cambiar la imagen ISO controla el sistema.
    Al menos la imagen se arma con un Limine fijo: `build-image.sh` usa un
-   commit concreto y falla si la copia local no coincide.
+   commit concreto y falla si la copia local no coincide. En la Raspberry
+   Pi 4 se suma el firmware UEFI de pftf, también de confianza:
+   `build-rpi4.sh` fija la versión y compara el SHA-256 si se le da
+   (`RPI4_UEFI_SHA256`); si no, lo imprime.
 9. **Un solo núcleo.** Varias invariantes (syscalls con interrupciones
    apagadas, la pila de kernel en una variable global) asumen un CPU. Con
    SMP hay que revisarlas antes de prender el segundo núcleo.

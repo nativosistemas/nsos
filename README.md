@@ -58,6 +58,7 @@ make test        # tests unitarios en el host
 make smoke       # arranca en QEMU, corre los tests internos y un test de fallo (como la CI)
 make run-arm     # ARM64: QEMU virt con UEFI
 make smoke-arm   # ARM64: tests en QEMU virt (como la CI)
+make rpi4        # tarjeta SD para la Raspberry Pi 4 (docs/raspberry-pi.md)
 make lint        # rustfmt + clippy
 make verify      # demostraciones en Lean + tests derivados del modelo (requiere elan)
 make kani        # pruebas de Kani sobre abi, kcore, link y store (requiere kani-verifier)
@@ -100,6 +101,7 @@ además el mapa de memoria de Limine.
 * [Contratos de canal tipados](docs/contratos.md)
 * [Hoja de ruta](docs/hoja-de-ruta.md) e [historial de hitos](docs/historial.md)
 * [Almacenamiento propio](docs/almacenamiento.md)
+* [ARM64](docs/arm64.md) y [Raspberry Pi 4](docs/raspberry-pi.md)
 * [Registro de `unsafe`](docs/unsafe.md)
 * [Verificación formal en Lean](verification/lean/README.md)
 * [Pruebas de Kani sobre el código Rust](verification/kani.md)

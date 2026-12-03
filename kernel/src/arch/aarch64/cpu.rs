@@ -67,3 +67,33 @@ pub fn counter() -> u64 {
 pub fn counter_hz() -> u64 {
     read_sysreg!("cntfrq_el0")
 }
+
+/// Después de escribir código en `[addr, addr + len)` (por el HHDM): lleva
+/// las líneas de datos hasta el punto de unificación y vacía la caché de
+/// instrucciones, para que la CPU ejecute lo escrito y no lo que tenía
+/// guardado de ese marco. En ARM64 las dos cachés no son coherentes.
+pub fn sync_icache(addr: u64, len: u64) {
+    // Tamaño mínimo de línea de la caché de datos (`CTR_EL0.DminLine`).
+    let ctr: u64;
+    // SAFETY: lectura de un registro de identificación, sin efectos.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4u64 << ((ctr >> 16) & 0xf);
+    let mut a = addr & !(line - 1);
+    while a < addr + len {
+        // SAFETY: limpiar una línea de caché no cambia memoria; `a` está
+        // mapeada (la acaba de escribir el llamador).
+        unsafe { asm!("dc cvau, {}", in(reg) a, options(nostack, preserves_flags)) };
+        a += line;
+    }
+    // SAFETY: barreras e invalidar la caché de instrucciones entera (de este
+    // núcleo) no cambian memoria.
+    unsafe {
+        asm!(
+            "dsb ish",
+            "ic iallu",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        )
+    };
+}

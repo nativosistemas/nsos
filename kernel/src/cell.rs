@@ -867,6 +867,13 @@ fn build(
                     core::ptr::copy_nonoverlapping(src.as_ptr(), phys_to_virt(p) as *mut u8, n)
                 };
             }
+            // Código: que la CPU no ejecute lo que quedó en su caché de
+            // instrucciones de este marco (en ARM64 no es coherente con lo
+            // que se acaba de escribir; QEMU no lo simula, la Raspberry Pi
+            // sí).
+            if seg.exec {
+                crate::arch::cpu::sync_icache(phys_to_virt(p), PAGE_SIZE);
+            }
             off += PAGE_SIZE;
         }
     }

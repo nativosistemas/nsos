@@ -1,7 +1,7 @@
 # Paquetes de las cells: cada carpeta de `cells/` (menos el runtime `rt`).
 CELL_PKGS := -p nsos-rt $(patsubst cells/%/,-p cell-%,$(filter-out cells/rt/,$(sort $(wildcard cells/*/))))
 
-.PHONY: all iso run run-uefi run-arm run-almacen test smoke smoke-uefi smoke-arm smoke-almacen demo-almacen lint verify kani fuzz clean
+.PHONY: all iso run run-uefi run-arm run-almacen test smoke smoke-uefi smoke-arm smoke-almacen demo-almacen lint verify kani fuzz rpi4 clean
 
 all: iso
 
@@ -18,6 +18,10 @@ run-uefi: iso
 run-arm:
 	ARCH=aarch64 tools/build-image.sh debug
 	ARCH=aarch64 tools/run-qemu.sh
+
+# Tarjeta SD para la Raspberry Pi 4 (docs/raspberry-pi.md)
+rpi4:
+	tools/build-rpi4.sh release
 
 # Almacenamiento propio (docs/almacenamiento.md), con un disco que sobrevive
 # entre arranques. MODO: sin-fin (escribe hasta Ctrl-A X), verificar,

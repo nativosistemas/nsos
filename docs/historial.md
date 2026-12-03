@@ -589,3 +589,18 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   llega.
 * La Raspberry Pi 4 no tiene SMMU delante de sus dispositivos: ahí el DMA
   sigue sin restricciones.
+
+## Raspberry Pi 4: preparación (hecho)
+
+* `make rpi4` (`tools/build-rpi4.sh`) arma la SD: el firmware UEFI de
+  pftf/RPi4 (versión fija, SHA-256 comprobado si se da), Limine y nsos, como
+  carpeta y como imagen con MBR. Se asegura de que `config.txt` tenga el
+  PL011 en los pines (`enable_uart=1`, `dtoverlay=miniuart-bt`).
+* Caché de instrucciones en ARM64: al cargar el código de una cell, el
+  kernel ahora limpia la caché de datos y vacía la de instrucciones. QEMU no
+  lo simula; en la Pi, sin esto, una cell podía ejecutar código viejo.
+* La consola: el kernel saltea los PL011 con `status = "disabled"`.
+  Probado contra el device tree real de la Pi 4 (PL011 en `0xfe201000`,
+  GIC-400 en `0xff841000`/`0xff842000`, sin PCI genérico ni SMMU) y con una
+  prueba de una consola como la de la Pi.
+* Guía en [raspberry-pi.md](raspberry-pi.md). Falta la prueba en la placa.

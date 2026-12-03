@@ -484,18 +484,18 @@ fn translate_ranges(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloc::vec::Vec;
 
     /// Arma un FDT a mano: `f` agrega tokens con el `Builder`.
-    pub(super) struct Builder {
+    pub(crate) struct Builder {
         st: Vec<u8>,
         strings: Vec<u8>,
     }
 
     impl Builder {
-        pub(super) fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Builder {
                 st: Vec::new(),
                 strings: Vec::new(),
@@ -506,18 +506,18 @@ mod tests {
                 self.st.push(0);
             }
         }
-        pub(super) fn begin(&mut self, name: &str) -> &mut Self {
+        pub(crate) fn begin(&mut self, name: &str) -> &mut Self {
             self.st.extend_from_slice(&TOKEN_BEGIN_NODE.to_be_bytes());
             self.st.extend_from_slice(name.as_bytes());
             self.st.push(0);
             self.pad();
             self
         }
-        pub(super) fn end(&mut self) -> &mut Self {
+        pub(crate) fn end(&mut self) -> &mut Self {
             self.st.extend_from_slice(&TOKEN_END_NODE.to_be_bytes());
             self
         }
-        pub(super) fn prop(&mut self, name: &str, value: &[u8]) -> &mut Self {
+        pub(crate) fn prop(&mut self, name: &str, value: &[u8]) -> &mut Self {
             let off = self.strings.len() as u32;
             self.strings.extend_from_slice(name.as_bytes());
             self.strings.push(0);
@@ -529,11 +529,11 @@ mod tests {
             self.pad();
             self
         }
-        pub(super) fn cells(&mut self, name: &str, cells: &[u32]) -> &mut Self {
+        pub(crate) fn cells(&mut self, name: &str, cells: &[u32]) -> &mut Self {
             let v: Vec<u8> = cells.iter().flat_map(|c| c.to_be_bytes()).collect();
             self.prop(name, &v)
         }
-        pub(super) fn build(&mut self) -> Vec<u8> {
+        pub(crate) fn build(&mut self) -> Vec<u8> {
             self.st.extend_from_slice(&TOKEN_END.to_be_bytes());
             let off_struct = HEADER_LEN + 16; // mapa de reservas vacío
             let off_strings = off_struct + self.st.len();

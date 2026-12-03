@@ -184,3 +184,7 @@ pub mod msr {
     /// Extended Feature Enable Register.
     pub const IA32_EFER: u32 = 0xC000_0080;
 }
+
+/// En x86_64 la caché de instrucciones es coherente con las escrituras: no
+/// hace falta nada (ver la versión de ARM64).
+pub fn sync_icache(_addr: u64, _len: u64) {}
