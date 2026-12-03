@@ -433,3 +433,86 @@ contract! {
         server sends { Keys }
     }
 }
+
+contract! {
+    /// La cell `red` ↔ el driver `virtnet`: tramas Ethernet crudas (un
+    /// flujo). Las tramas van sin el FCS y como mucho de 224 bytes (lo que
+    /// entra en un mensaje); el driver descarta las más grandes. Al empezar,
+    /// el driver manda la MAC del dispositivo. El driver nunca espera al
+    /// mandar: si la cola de `red` está llena, descarta (`Contract.eth`).
+    pub stream eth {
+        messages {
+            /// Trama para mandar.
+            Tx(1) {
+                /// La trama (cabecera Ethernet incluida).
+                frame: Bytes<224>,
+            },
+            /// Trama que llegó.
+            Rx(2) {
+                /// La trama (cabecera Ethernet incluida).
+                frame: Bytes<224>,
+            },
+            /// La MAC del dispositivo.
+            Mac(3) {
+                /// La dirección.
+                mac: [u8; 6],
+            },
+        }
+        client sends { Tx }
+        server sends { Rx, Mac }
+    }
+}
+
+contract! {
+    /// Un cliente ↔ la cell `red`: pedir conexiones TCP, de a una
+    /// (`Contract.tcp`). Cada conexión es un canal `tcp_data` aparte, que
+    /// llega en `Connected`.
+    pub contract tcp {
+        messages {
+            /// Conectarse a `addr:port` (IPv4).
+            Connect(1) {
+                /// Dirección IPv4.
+                addr: [u8; 4],
+                /// Puerto.
+                port: u16,
+            },
+            /// La conexión está establecida.
+            Connected(2) {
+                /// El extremo del cliente de la conexión.
+                data: Endpoint<tcp_data::client::Open>,
+            },
+            /// No se pudo conectar.
+            Refused(3) {
+                /// Por qué (`Error` del ABI).
+                code: u32,
+            },
+        }
+        start Ready;
+        client Ready { Connect => Connecting }
+        server Connecting { Connected => Ready, Refused => Ready }
+    }
+}
+
+contract! {
+    /// Una conexión TCP (un flujo, `Contract.tcpData`). `red` manda sin
+    /// esperar: lo que no entra en la cola del cliente queda en el búfer de
+    /// la conexión y TCP frena al otro lado, así no se pierde nada. Cerrar
+    /// el canal cierra la conexión, y `red` lo cierra cuando el otro lado
+    /// termina.
+    pub stream tcp_data {
+        messages {
+            /// Bytes para mandar.
+            Send(1) {
+                /// Los bytes.
+                data: Bytes<224>,
+            },
+            /// Bytes que llegaron.
+            Recv(2) {
+                /// Los bytes.
+                data: Bytes<224>,
+            },
+        }
+        client sends { Send }
+        server sends { Recv }
+    }
+}
