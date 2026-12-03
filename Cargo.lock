@@ -46,6 +46,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cell-consola"
+version = "0.1.0"
+dependencies = [
+ "nsos-rt",
+]
+
+[[package]]
 name = "cell-contador-roto"
 version = "0.1.0"
 dependencies = [

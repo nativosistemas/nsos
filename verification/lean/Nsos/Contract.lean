@@ -682,4 +682,13 @@ def net : Contract := ⟨0, [⟨0, .ab, 1, 0⟩, ⟨0, .ba, 2, 0⟩]⟩
 
 theorem net_is_stream : streamB net = true ∧ check net = none := by decide
 
+/-- `terminal` (la cell `consola` ↔ el kernel): un flujo. Estado `Open` 0.
+Etiquetas: `Keys` 1 (lo que se tecleó, del kernel a la cell), `Out` 2
+(texto que la cell escribe tal cual en la consola). El kernel manda `Keys`
+sin bloquear y descarta lo que no entra (la regla de los flujos, arriba);
+la cell puede esperar al mandar `Out` porque el kernel nunca espera. -/
+def terminal : Contract := ⟨0, [⟨0, .ab, 2, 0⟩, ⟨0, .ba, 1, 0⟩]⟩
+
+theorem terminal_is_stream : streamB terminal = true ∧ check terminal = none := by decide
+
 end Nsos.Contract

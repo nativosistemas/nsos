@@ -604,3 +604,28 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   GIC-400 en `0xff841000`/`0xff842000`, sin PCI genérico ni SMMU) y con una
   prueba de una consola como la de la Pi.
 * Guía en [raspberry-pi.md](raspberry-pi.md). Falta la prueba en la placa.
+
+## Consola interactiva (hecho)
+
+* Primer paso hacia SSH desde nsos. Modelo primero: el contrato `terminal`
+  es un flujo (`Contract.terminal_is_stream`), así valen las propiedades ya
+  demostradas de los flujos; el kernel manda sin esperar y descarta.
+* El kernel lee el puerto serie (COM1 en x86_64, el PL011 en ARM64) cada
+  10 ms en un hilo y manda lo que llega por el canal `terminal`; escribe tal
+  cual lo que la cell le manda. Solo la cell que tiene la terminal lee el
+  teclado y escribe sin el prefijo `[nombre]` de `debug_log`.
+* Cell `consola`: edición mínima (letras, borrar, Enter) y los comandos
+  `ayuda`, `eco`, `tiempo`, `limpiar` y `salir`. Arranca en la demo (la
+  Raspberry Pi) y sola con `test-consola`.
+* `tools/terminal-test.py` (en `make smoke` y `make smoke-arm`) teclea por el
+  serie y comprueba las respuestas. Escribir la salida con prefijo o
+  cambiar la tabla del contrato lo hace fallar.
+* De paso: el test negativo de PAN (`test-smap-fault` en ARM64) cambiaba la
+  mitad baja y después imprimía; si en el medio el scheduler pasaba a otro
+  hilo del kernel, al volver la mitad baja era otra y la lectura daba «no
+  presente» en vez del fallo de PAN (falló una vez). Ahora mapea y lee con
+  las interrupciones apagadas.
+* También: `store-test.sh` leía la última versión confirmada del log de un
+  QEMU muerto con `kill -9`, y a veces la última línea quedaba cortada
+  («versión 13» de «versión 1313»); con KVM la prueba falló así una vez.
+  Ahora solo cuenta líneas completas (terminadas en `\r`).

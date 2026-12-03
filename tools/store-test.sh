@@ -107,7 +107,10 @@ for i in $(seq "$ROUNDS"); do
     # Matar al proceso de QEMU (run-qemu.sh hace exec).
     kill -9 "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
-    last=$(sed -n 's/.*escritor: escribí la versión \([0-9]*\).*/\1/p' "$LOG" | tail -n 1)
+    # Solo líneas completas: el `kill -9` puede cortar la última a la mitad
+    # ("versión 13" de "versión 1313"). El kernel termina cada línea con
+    # `\r\n`, así que una línea entera tiene el `\r`.
+    last=$(sed -n 's/.*escritor: escribí la versión \([0-9]*\)\r$/\1/p' "$LOG" | tail -n 1)
     [[ -n "$last" ]] || { cat "$LOG"; fail "ronda $i: el escritor no llegó a escribir"; }
     VLOG="$ROOT/build/almacen-kill-$i-verificar.log"
     boot verificar "$DISK" "$VLOG"

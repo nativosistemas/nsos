@@ -227,3 +227,20 @@ macro_rules! kprintln {
     () => { $crate::kprint!("\n") };
     ($($arg:tt)*) => { $crate::kprint!("{}\n", format_args!($($arg)*)) };
 }
+
+/// Lee del puerto serie lo que haya llegado, hasta llenar `buf`. Devuelve
+/// cuántos bytes leyó.
+pub fn read_input(buf: &mut [u8]) -> usize {
+    let mut s = SERIAL.lock();
+    let mut n = 0;
+    while n < buf.len() {
+        match s.read_byte() {
+            Some(b) => {
+                buf[n] = b;
+                n += 1;
+            }
+            None => break,
+        }
+    }
+    n
+}

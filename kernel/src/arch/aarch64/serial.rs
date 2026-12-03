@@ -13,6 +13,7 @@ static BASE: AtomicU64 = AtomicU64::new(0);
 const DR: u64 = 0x00;
 const FR: u64 = 0x18;
 const FR_TXFF: u32 = 1 << 5;
+const FR_RXFE: u32 = 1 << 4;
 
 /// Fija la dirección virtual del UART (ya mapeado como dispositivo).
 pub fn set_base(virt: u64) {
@@ -78,6 +79,22 @@ impl Serial {
 }
 
 impl Serial {
+    /// Un byte recibido, si hay (`FR.RXFE` en cero).
+    pub fn read_byte(&mut self) -> Option<u8> {
+        let base = BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return None;
+        }
+        // SAFETY: `base` es el PL011 mapeado como dispositivo (`set_base`);
+        // FR y DR son registros de 32 bits. Leer DR saca el byte de la FIFO.
+        unsafe {
+            if ((base + FR) as *const u32).read_volatile() & FR_RXFE != 0 {
+                return None;
+            }
+            Some(((base + DR) as *const u32).read_volatile() as u8)
+        }
+    }
+
     /// Escribe bytes tal cual (con `\r` antes de cada `\n`).
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {

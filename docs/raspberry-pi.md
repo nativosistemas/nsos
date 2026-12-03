@@ -99,7 +99,10 @@ cell 1 "pong": ...
 ```
 
 y después las cells de la demo (`ping`, `pong`, `intruso`, el supervisor
-`init` reiniciando a `fragil`, ...). `PAN no` es lo esperado: el Cortex-A72
+`init` reiniciando a `fragil`, ...) y la consola interactiva: un prompt
+`nsos> ` donde se puede teclear (`ayuda` lista los comandos). Los mensajes de
+las otras cells pueden mezclarse con lo que se teclea; Enter muestra el
+prompt de nuevo. `PAN no` es lo esperado: el Cortex-A72
 de la Pi 4 no lo tiene (ver [amenazas.md](amenazas.md), punto 10).
 
 ## Si algo falla

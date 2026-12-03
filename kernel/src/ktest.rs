@@ -174,7 +174,7 @@ const TEST_VADDR: u64 = 0xffff_a000_0000_0000;
 /// Para el test negativo de SMAP/PAN: mapea una página *de usuario* (bit
 /// USER) en la mitad baja activa y devuelve su dirección.
 pub fn map_user_test_page() -> u64 {
-    const USER_VADDR: u64 = 0x7000_0000;
+    const USER_VADDR: u64 = USER_TEST_VADDR;
     let phys = pmm::alloc_frame().expect("sin marcos");
     let mut alloc = pmm::alloc_frame;
     let f = flags::USER | flags::NO_EXECUTE;
@@ -199,6 +199,9 @@ pub fn map_user_test_page() -> u64 {
     }
     USER_VADDR
 }
+
+/// Dirección de la página de usuario de `test-smap-fault`.
+pub const USER_TEST_VADDR: u64 = 0x7000_0000;
 
 /// KPTI: un espacio de cell nuevo. Con su raíz de usuario se ve su página
 /// igual que con la del kernel, y del kernel solo los stubs de entrada (sin

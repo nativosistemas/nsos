@@ -409,3 +409,27 @@ contract! {
         server sends { Recv }
     }
 }
+
+contract! {
+    /// La cell de consola (`consola`) ↔ el kernel: un flujo. El kernel
+    /// manda lo que se teclea en el puerto serie; la cell manda texto que el
+    /// kernel escribe tal cual en la consola, sin el prefijo `[nombre]` de
+    /// `debug_log`. El kernel nunca espera al mandar: si la cola está llena,
+    /// descarta las teclas (`Contract.terminal_is_stream`).
+    pub stream terminal {
+        messages {
+            /// Bytes que llegaron del teclado (del puerto serie).
+            Keys(1) {
+                /// Los bytes, tal cual.
+                data: Bytes<224>,
+            },
+            /// Texto para la consola.
+            Out(2) {
+                /// El texto, tal cual.
+                data: Bytes<224>,
+            },
+        }
+        client sends { Out }
+        server sends { Keys }
+    }
+}

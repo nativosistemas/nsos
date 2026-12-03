@@ -99,6 +99,16 @@ for variant in "" --clave-distinta; do
     }
     tail -n 1 "$log"
 done
+# Consola interactiva (una vez por arquitectura): se teclean comandos por el
+# puerto serie. Ver tools/terminal-test.py.
+if [[ $# -eq 0 ]]; then
+    log="$ROOT/build/$ARCH-consola.log"
+    "$ROOT/tools/terminal-test.py" >"$log" 2>&1 || {
+        cat "$log"
+        exit 1
+    }
+    tail -n 1 "$log"
+fi
 # Almacenamiento propio (una vez, con BIOS en x86_64): ver tools/store-test.sh.
 if [[ $# -eq 0 ]]; then
     log="$ROOT/build/almacen.log"

@@ -10,7 +10,8 @@
 //!   demostró `echo_check` y `note_check`.
 
 use nsos_contract::protocols::{
-    block, console, counter, echo, handover, net, note, restore, store_obj, store_root, store_share,
+    block, console, counter, echo, handover, net, note, restore, store_obj, store_root,
+    store_share, terminal,
 };
 use nsos_contract::Msg;
 use nsos_contract::{check, stream_check, CheckError, Dir, Transition};
@@ -94,6 +95,7 @@ fn protocol_tables_are_the_model_ones() {
         ("store_root", store_root::START, store_root::TRANSITIONS),
         ("store_obj", store_obj::START, store_obj::TRANSITIONS),
         ("store_share", store_share::START, store_share::TRANSITIONS),
+        ("terminal", terminal::START, terminal::TRANSITIONS),
         ("console", console::START, console::TRANSITIONS),
         ("block", block::START, block::TRANSITIONS),
         ("net", net::START, net::TRANSITIONS),
