@@ -24,6 +24,7 @@ mod quota;
 mod sched;
 mod sync;
 mod syscall;
+mod terminal;
 mod trap;
 mod usercopy;
 
@@ -160,13 +161,19 @@ extern "C" fn kmain() -> ! {
         // Test negativo: con SMAP (PAN en ARM64), que el kernel lea una
         // página de usuario directamente (sin `usercopy`) debe producir un
         // fallo de página y un pánico.
-        let v = ktest::map_user_test_page();
         kprintln!(
             "test-smap-fault: el kernel lee una página de usuario en {:#x}",
-            v
+            ktest::USER_TEST_VADDR
         );
-        // SAFETY: deliberadamente prohibido por SMAP; se espera el #PF.
-        let x = unsafe { (v as *const u64).read_volatile() };
+        // Mapear y leer sin interrupciones: en ARM64 la página está en una
+        // mitad baja propia (`TTBR0_EL1`), y si el scheduler pasara a otro
+        // hilo del kernel en el medio, al volver la mitad baja sería otra y
+        // la lectura daría «no presente» en vez del fallo de PAN.
+        let x = cpu::without_interrupts(|| {
+            let v = ktest::map_user_test_page();
+            // SAFETY: deliberadamente prohibido por SMAP; se espera el #PF.
+            unsafe { (v as *const u64).read_volatile() }
+        });
         kprintln!("ERROR: el kernel leyó memoria de usuario sin SMAP ({})", x);
         arch::qemu_exit(arch::QemuExit::Failure);
     }
@@ -207,6 +214,31 @@ extern "C" fn kmain() -> ! {
         });
     }
 
+    // La consola interactiva sola (`tools/terminal-test.py`): termina cuando
+    // la cell `consola` termina, con éxito si salió con 0.
+    if has_flag("test-consola") {
+        sched::spawn("arranque", || {
+            if let Err(e) = boot_console() {
+                kprintln!("no arrancó la consola: {}", e);
+            }
+        });
+        sched::wait_all();
+        // Lo último que escribió la consola, antes de apagar.
+        let t0 = arch::time::now_ns();
+        while !terminal::done() && arch::time::now_ns() - t0 < 1_000_000_000 {
+            cpu::wait_for_interrupt();
+        }
+        let ok = cell::EXITS
+            .lock()
+            .iter()
+            .any(|(n, s)| n == "consola" && *s == cell::ExitStatus::Exited(0));
+        arch::qemu_exit(if ok {
+            arch::QemuExit::Success
+        } else {
+            arch::QemuExit::Failure
+        });
+    }
+
     if has_flag("test-iommu") {
         let ok = ktest::run_iommu();
         arch::qemu_exit(if ok {
@@ -237,6 +269,9 @@ extern "C" fn kmain() -> ! {
         if let Err(e) = boot_demo_cells() {
             kprintln!("no se pudieron arrancar las cells: {}", e);
         }
+        if let Err(e) = boot_console() {
+            kprintln!("no arrancó la consola: {}", e);
+        }
     });
 
     // Este contexto es ahora el hilo idle.
@@ -252,6 +287,23 @@ pub fn module(name: &str) -> Option<&'static [u8]> {
         .iter()
         .find(|m| m.path().rsplit('/').next() == Some(name))
         .map(|m| m.bytes())
+}
+
+/// Arranca la cell `consola` con la terminal: el teclado del puerto serie es
+/// suyo.
+pub fn boot_console() -> Result<(), &'static str> {
+    let img = module("consola").ok_or("falta el módulo consola")?;
+    let (user, kernel) = cell::channel_create(nsos_contract::protocols::terminal::ID);
+    let cap = nsos_kcore::cspace::Cap {
+        object: cell::KObject::Channel(user),
+        rights: cell::ENDPOINT_RIGHTS,
+    };
+    cell::spawn("consola", img, alloc::vec![cap]).map_err(|e| {
+        kprintln!("cell::spawn: {:?}", e);
+        "la consola no arrancó"
+    })?;
+    terminal::start(kernel);
+    Ok(())
 }
 
 /// Arranca `ping` y `pong` conectados por un canal, y la cell `intruso`.

@@ -234,6 +234,7 @@ como violación. Ningún cliente del sistema lo mandaba.
 | `console` | `hola` ↔ `virtcon` | `Ready: Write → Writing`; `Writing: Written → Ready` | 1 |
 | `block` | `almacen` ↔ `virtblk` | `Ready: Info → Asking`, `Read`/`Write`/`Flush → Busy`; `Asking: Geometry → Ready`; `Busy: Done → Ready` | 1 |
 | `net` (flujo) | `enlace` ↔ `virtnet` | `Open: Send → Open` (cliente), `Recv → Open` (servidor) | sin cota |
+| `terminal` (flujo) | `consola` ↔ el kernel | `Open: Out → Open` (cliente), `Keys → Open` (servidor) | sin cota; el kernel manda sin esperar y descarta |
 
 **Flujos.** La red no es pedido y respuesta: `enlace` manda paquetes cuando
 quiere y `virtnet` le entrega cada trama que llega. Eso es un estado en el

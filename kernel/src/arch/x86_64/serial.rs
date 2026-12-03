@@ -63,6 +63,11 @@ impl Serial {
 }
 
 impl Serial {
+    /// Un byte recibido, si hay (`LSR.DR`).
+    pub fn read_byte(&mut self) -> Option<u8> {
+        (self.line_status.read() & 1 != 0).then(|| self.data.read())
+    }
+
     /// Escribe bytes tal cual (con `\r` antes de cada `\n`).
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {

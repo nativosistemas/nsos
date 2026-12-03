@@ -225,6 +225,7 @@ cells/caos/        fuzzer de syscalls (50 000 llamadas al azar)
 cells/bench/       benchmarks (bandera de arranque `bench`)
 cells/virtcon/     driver virtio-console en user-space
 cells/hola/        cliente del driver: escribe por la consola virtio
+cells/consola/     consola interactiva sobre el puerto serie (flujo `terminal`)
 cells/virtblk/     driver virtio-blk en user-space (protocolo de bloques)
 cells/almacen/     almacén de objetos (copy-on-write) sobre virtblk
 cells/escritor|curioso/  clientes del almacén (dueños 1 y 2)
