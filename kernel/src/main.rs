@@ -21,6 +21,7 @@ mod ktest;
 mod mm;
 mod pci;
 mod quota;
+mod random;
 mod sched;
 mod sync;
 mod syscall;
@@ -134,6 +135,7 @@ extern "C" fn kmain() -> ! {
 
     // Interrupciones y scheduler.
     arch::time::init(TIMER_HZ);
+    random::init(has_flag("sin-azar"));
     sched::init();
     // Desde acá la consola escribe por el búfer y su hilo (`console`).
     console::start();

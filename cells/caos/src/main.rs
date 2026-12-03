@@ -73,8 +73,8 @@ impl Rng {
 }
 
 /// Syscalls existentes salvo `exit`, más algunos números inválidos.
-const CALLS: [u64; 23] = [
-    0, 1, 3, 10, 11, 12, 20, 21, 22, 23, 30, 40, 41, 42, 43, 50, 51, 52, 60, 61, 62, 99, 4096,
+const CALLS: [u64; 24] = [
+    0, 1, 3, 4, 10, 11, 12, 20, 21, 22, 23, 30, 40, 41, 42, 43, 50, 51, 52, 60, 61, 62, 99, 4096,
 ];
 
 /// Un argumento "interesante".

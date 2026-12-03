@@ -38,7 +38,30 @@ const TESTS: &[Test] = &[
         "cuotas: la reserva de CPU al repartir y al morir",
         cpu_reserve_moves,
     ),
+    (
+        "azar: números distintos, o ninguno sin fuentes",
+        random_numbers,
+    ),
 ];
+
+/// Con fuentes, el generador está instanciado y dos pedidos dan bytes
+/// distintos; con `sin-azar`, no está instanciado y no da nada (ni toca la
+/// salida).
+fn random_numbers() -> Result<(), &'static str> {
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    if crate::random::off() {
+        check(!crate::random::ready(), "instanciado sin fuentes")?;
+        check(
+            crate::random::fill(&mut a) == Err(nsos_abi::Error::Unsupported) && a == [0; 32],
+            "dio números sin fuentes",
+        )
+    } else {
+        check(crate::random::ready(), "sin entropía (¿faltan fuentes?)")?;
+        crate::random::fill(&mut a).map_err(|_| "fill falló")?;
+        crate::random::fill(&mut b).map_err(|_| "fill falló")?;
+        check(a != b && a != [0; 32], "dos pedidos iguales")
+    }
+}
 
 /// Ejecuta todos los tests. Devuelve `true` si pasaron todos.
 pub fn run() -> bool {
@@ -523,9 +546,9 @@ use crate::VIRTIO_NET;
 /// Una de las dos máquinas de la migración. El kernel descubre la placa de
 /// red y entrega sus recursos al driver `virtnet`; al `enlace` le da un canal
 /// con el driver y, en un `Memory` de solo lectura, la clave compartida (el
-/// módulo `enlace.key`), el rol de esta máquina y una semilla para su nonce
-/// (`arch::nonce_seed`). Espera a que todas las
-/// cells terminen y exige que terminen con 0.
+/// módulo `enlace.key`) y el rol de esta máquina (el nonce lo saca de la
+/// syscall `random`). Espera a que todas las cells terminen y exige que
+/// terminen con 0.
 pub fn run_migration(origin: bool) -> bool {
     use crate::cell::{self, KObject};
     use nsos_abi::Rights;
@@ -575,10 +598,9 @@ pub fn run_migration(origin: bool) -> bool {
         if key.len() < 32 {
             return Err("la clave del enlace tiene menos de 32 bytes");
         }
-        let mut config = [0u8; 49];
+        let mut config = [0u8; 33];
         config[..32].copy_from_slice(&key[..32]);
         config[32] = if origin { 0 } else { 1 };
-        config[33..49].copy_from_slice(&crate::arch::nonce_seed());
         let config = Cap {
             object: KObject::Memory(cell::MemObj::from_bytes(&config).ok_or("sin memoria")?),
             rights: Rights::READ,
@@ -797,6 +819,11 @@ pub fn run_cells() -> bool {
                 ..
             })
         ),
+    );
+    let served = crate::random::SERVED.load(core::sync::atomic::Ordering::Relaxed);
+    check(
+        "azar: las cells recibieron números (ninguno con sin-azar)",
+        (served > 0) != crate::random::off(),
     );
     check(
         "caos: 50000 syscalls al azar y termina con 0",

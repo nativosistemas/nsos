@@ -9,6 +9,7 @@ pub mod gic;
 pub mod iommu;
 pub mod paging;
 pub mod platform;
+pub mod rng200;
 pub mod serial;
 pub mod trap;
 
@@ -95,24 +96,43 @@ pub mod irq {
     }
 }
 
-/// Semilla para el nonce del enlace entre máquinas. Una cell en EL0 no
-/// puede saber si la CPU tiene `RNDR` (y la Cortex-A76 no lo tiene), así
-/// que el kernel la deriva de la semilla que deja el firmware en el device
-/// tree (`/chosen/rng-seed`, nueva en cada arranque) y del contador:
-/// `HMAC-SHA256(semilla, "nsos-nonce" ‖ contador)`. Sin semilla del
-/// firmware devuelve ceros y la cell se niega a usarla.
-pub fn nonce_seed() -> [u8; 16] {
-    let p = platform::get();
-    let mut out = [0; 16];
-    if p.rng_seed_len == 0 {
-        return out;
+/// Entropía para el generador del kernel (`random`), de lo que haya:
+/// - `RNDR`, si la CPU lo tiene (`ID_AA64ISAR0_EL1.RNDR`; la Cortex-A76 de
+///   QEMU y la A72 de la Pi 4 no lo tienen): 64 bits por valor;
+/// - la semilla del firmware en el device tree (`/chosen/rng-seed`, nueva en
+///   cada arranque; QEMU deja 32 bytes): 8 bits por byte;
+/// - el RNG200 de la Raspberry Pi 4: 32 bits por palabra.
+///
+/// `name` recibe el nombre de cada fuente que aportó.
+pub fn entropy(e: &mut nsos_kcore::drbg::Entropy, name: &mut dyn FnMut(&'static str)) {
+    if cpu::has_rndr() {
+        let mut got = false;
+        for _ in 0..8 {
+            if let Some(v) = cpu::rndr() {
+                e.add(&v.to_le_bytes(), 64);
+                got = true;
+            }
+        }
+        if got {
+            name("RNDR");
+        }
     }
-    let mac = nsos_link::sha256::hmac(
-        &p.rng_seed[..p.rng_seed_len],
-        &[b"nsos-nonce", &cpu::counter().to_le_bytes()],
-    );
-    out.copy_from_slice(&mac[..16]);
-    out
+    let p = platform::get();
+    if p.rng_seed_len > 0 {
+        let seed = &p.rng_seed[..p.rng_seed_len];
+        e.add(seed, 8 * seed.len() as u32);
+        name("rng-seed del firmware");
+    }
+    if !e.ready() {
+        let mut w = [0u32; 16];
+        let n = rng200::read(&mut w, 100_000_000);
+        for v in &w[..n] {
+            e.add(&v.to_le_bytes(), 32);
+        }
+        if n > 0 {
+            name("RNG200");
+        }
+    }
 }
 
 /// Cede la CPU al scheduler con una excepción síncrona (`svc` desde EL1).

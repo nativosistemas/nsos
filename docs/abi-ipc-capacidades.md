@@ -111,11 +111,12 @@ implementación (hito 7): `debug_log`, `yield`, `exit`, `clock_monotonic`,
 (hito 13) `channel_call` y `mem_unmap`: todas las del ABI v1. Después
 (contratos, etapa 5) `channel_contract`, y `channel_create` toma el contrato
 como segundo argumento; los dos cambios son compatibles con lo anterior.
-Resumen:
+Y `random` (números al azar del generador del kernel; `Unsupported` si el
+kernel no juntó entropía suficiente). Resumen:
 
 | Rango | Subsistema | Llamadas |
 |---|---|---|
-| 0x | básicas | `debug_log`, `yield`, `exit`, `clock_monotonic` |
+| 0x | básicas | `debug_log`, `yield`, `exit`, `clock_monotonic`, `random` |
 | 1x | capacidades | `cap_dup`, `cap_drop`, `cap_info` |
 | 2x | canales | `channel_create`, `channel_send`, `channel_recv`, `channel_call`, `channel_contract` |
 | 3x | espera | `wait` |

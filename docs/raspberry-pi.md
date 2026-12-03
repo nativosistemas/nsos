@@ -94,6 +94,7 @@ iommu: no hay SMMU en el device tree; el DMA de los dispositivos no está restri
 ...
 mm: PXN sí, PAN no
 timer: generic timer a 100 Hz, contador de 54 MHz
+azar: 512 bits de entropía (RNG200)
 nsos: arranque OK
 cell 1 "pong": ...
 ```
@@ -123,4 +124,8 @@ Mandá el log entero del puerto serie. Lo más útil:
 * **Red**: la Ethernet de la Pi 4 (GENET) necesita su propio driver.
 * **SMMU**: la Pi 4 no tiene; el DMA de los dispositivos queda sin
   restricciones (ver [amenazas.md](amenazas.md), punto 2).
+* **Números al azar**: el driver del generador RNG200 de la Pi 4 sigue al
+  de Linux pero no se probó en la placa. Si en el arranque aparece `azar: 0
+  bits de entropía`, la syscall `random` no da números (y la cell `enlace`
+  no arranca); mandame ese log.
 * **Un solo núcleo**: nsos usa uno de los cuatro.
