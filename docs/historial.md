@@ -625,3 +625,7 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   hilo del kernel, al volver la mitad baja era otra y la lectura daba «no
   presente» en vez del fallo de PAN (falló una vez). Ahora mapea y lee con
   las interrupciones apagadas.
+* También: `store-test.sh` leía la última versión confirmada del log de un
+  QEMU muerto con `kill -9`, y a veces la última línea quedaba cortada
+  («versión 13» de «versión 1313»); con KVM la prueba falló así una vez.
+  Ahora solo cuenta líneas completas (terminadas en `\r`).
