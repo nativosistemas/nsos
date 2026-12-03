@@ -84,6 +84,16 @@ pub fn route_spi(id: u32) {
     enable(id);
 }
 
+/// Como [`route_spi`], pero por flanco (las de MSI). Solo la usa la prueba
+/// del IOMMU.
+#[allow(dead_code)]
+pub fn route_spi_edge(id: u32) {
+    route_spi(id);
+    let cfg = GICD_ICFGR + 4 * (id as u64 / 16);
+    let shift = (id % 16) * 2;
+    write(&GICD, cfg, read(&GICD, cfg) | 0b10 << shift);
+}
+
 /// Deshabilita (enmascara) la interrupción `id`.
 pub fn disable(id: u32) {
     write(&GICD, GICD_ICENABLER + 4 * (id as u64 / 32), 1 << (id % 32));

@@ -32,6 +32,7 @@ ARCH=aarch64 tools/migrate-test.sh  # solo la migración entre dos QEMU
 | Consola | COM1 | PL011 del device tree (con búfer hasta que se mapea; si el kernel muere antes, el búfer sale por semihosting) |
 | Descubrir dispositivos | direcciones fijas y PCI por CF8/CFC | device tree de Limine (request DTB) y PCI por ECAM |
 | BAR de E/S de PCI | los asigna el firmware | los asigna el kernel (asignador verificado); la cell los usa con la misma capacidad `IoPorts` y el kernel los traduce a la ventana de E/S |
+| IOMMU (DMA de los dispositivos) | VT-d, de la tabla DMAR de ACPI, con remapeo de interrupciones | SMMUv3 del device tree (`arm,smmu-v3`, `iommu-map`); las MSI pasan por sus tablas. QEMU `virt` con `iommu=smmuv3`; la Pi 4 no tiene |
 | Disco de arranque en QEMU | CD (ISO) | NVMe (así el único virtio-blk es el del almacén) |
 | Salida de QEMU en tests | `isa-debug-exit` | semihosting (bandera `semihosting`) |
 | Código de un fallo de página | vector 14 | `EC` 0x24 (data abort desde EL0) |
@@ -141,5 +142,8 @@ entra en Kani; lo cubren tests en el host con árboles alterados.
   informa (`mm: PXN sí, PAN no`), y el test negativo `test-smap-fault`
   falla como debe (`ARM_CPU=cortex-a72 make run-arm` lo reproduce). El aislamiento de
   las cells no depende de PAN; PAN protege contra bugs del kernel.
+* **DMA**: la Pi 4 no tiene SMMU delante de sus dispositivos (PCIe, USB):
+  el kernel lo avisa al arrancar y el DMA queda sin restricciones, como en
+  una máquina x86_64 sin IOMMU.
 * **Pendiente también**: el controlador PCIe de la Pi, lector de FAT32
   para la SD, `random_u64` en las cells (RNDR o una syscall), SMP.

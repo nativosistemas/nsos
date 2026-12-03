@@ -182,6 +182,56 @@ impl PciHost {
     }
 }
 
+/// IOMMU de ARM (SMMUv3, `arm,smmu-v3`) que traduce el DMA del controlador
+/// PCI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Smmu {
+    /// Registros (dos páginas de 64 KiB).
+    pub regs: Region,
+    /// Cómo se pasa del identificador PCI (bus, dispositivo y función) al
+    /// número de stream del SMMU (`iommu-map` del controlador PCI).
+    pub map: SidMap,
+}
+
+/// Una entrada de `iommu-map`: los identificadores PCI
+/// `rid_base..rid_base + len` van a los streams `sid_base..`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SidMap {
+    /// Primer identificador PCI.
+    pub rid_base: u32,
+    /// Stream del primero.
+    pub sid_base: u32,
+    /// Cuántos.
+    pub len: u32,
+}
+
+impl SidMap {
+    /// Stream de un identificador PCI, si lo cubre la entrada.
+    pub fn sid(&self, rid: u16) -> Option<u32> {
+        let off = (rid as u32).checked_sub(self.rid_base)?;
+        if off >= self.len {
+            return None;
+        }
+        self.sid_base.checked_add(off)
+    }
+}
+
+/// Lee `iommu-map` (entradas de 4 celdas: rid, phandle, sid, largo) y
+/// devuelve la primera que apunta al nodo con `phandle`.
+pub fn iommu_map(prop: &[u8], phandle: u32) -> Option<SidMap> {
+    for e in prop.as_chunks::<16>().0 {
+        let cell = |i: usize| read_cells(e.get(4 * i..)?, 1).map(|v| v as u32);
+        if cell(1)? == phandle {
+            return Some(SidMap {
+                rid_base: cell(0)?,
+                sid_base: cell(2)?,
+                len: cell(3)?,
+            });
+        }
+    }
+    None
+}
+
 /// Lo que el kernel necesita del device tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Platform {
@@ -195,6 +245,8 @@ pub struct Platform {
     pub pci: Option<PciHost>,
     /// Líneas INTx de PCI hacia el GIC (`interrupt-map` del controlador).
     pub intx: Option<crate::irq::IntxMap>,
+    /// SMMU que traduce el DMA del controlador PCI, si hay.
+    pub smmu: Option<Smmu>,
     /// Semilla aleatoria del firmware (`/chosen/rng-seed`), hasta 64 bytes.
     pub rng_seed: [u8; 64],
     /// Cuántos bytes de `rng_seed` vinieron del firmware.
@@ -215,6 +267,7 @@ impl Platform {
             gicc: None,
             pci: None,
             intx: None,
+            smmu: None,
             rng_seed: [0; 64],
             rng_seed_len: 0,
         };
@@ -244,6 +297,17 @@ impl Platform {
             (Some(pci), Some(gic)) => intx_map(pci, gic),
             _ => None,
         };
+        // El SMMU que nombra el `iommu-map` del controlador PCI.
+        if let (Some(pci), Some(smmu)) = (&pci, fdt.find_compatible("arm,smmu-v3")) {
+            let map =
+                prop_u32(&smmu, b"phandle").and_then(|ph| iommu_map(pci.prop(b"iommu-map")?, ph));
+            if let (Some(regs), Some(map)) = (smmu.reg(0), map) {
+                p.smmu = Some(Smmu {
+                    regs: region(regs),
+                    map,
+                });
+            }
+        }
         if let Some(seed) = chosen.and_then(|c| c.prop(b"rng-seed")) {
             let n = seed.len().min(p.rng_seed.len());
             p.rng_seed[..n].copy_from_slice(&seed[..n]);
@@ -364,6 +428,31 @@ mod tests {
     }
 
     #[test]
+    fn qemu_virt_smmu() {
+        // `-M virt,iommu=smmuv3`.
+        let b = include_bytes!("../tests/data/qemu-virt-smmu.dtb");
+        let p = Platform::from_fdt(&Fdt::new(b).unwrap());
+        let smmu = p.smmu.unwrap();
+        assert_eq!(
+            smmu.regs,
+            Region {
+                base: 0x905_0000,
+                len: 0x2_0000
+            }
+        );
+        assert_eq!(smmu.map.sid(0x20), Some(0x20));
+        assert_eq!(smmu.map.sid(0xffff), Some(0xffff));
+        let ram = [Region {
+            base: 0x4000_0000,
+            len: 0x1000_0000,
+        }];
+        assert!(mmio_allowed(smmu.regs, &ram));
+        // Sin SMMU en el device tree, no hay.
+        let b = include_bytes!("../tests/data/qemu-virt.dtb");
+        assert_eq!(Platform::from_fdt(&Fdt::new(b).unwrap()).smmu, None);
+    }
+
+    #[test]
     fn mmio_rules() {
         let ram = [Region {
             base: 0x4000_0000,
@@ -425,6 +514,24 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// Con cualquier `iommu-map` de hasta dos entradas y cualquier
+    /// identificador PCI: sin pánicos ni desbordes, y el stream que da está
+    /// dentro del rango de la entrada.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn sid_map_any() {
+        let b: [u8; 32] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= 32);
+        if let Some(m) = iommu_map(&b[..n], kani::any()) {
+            let rid: u16 = kani::any();
+            if let Some(sid) = m.sid(rid) {
+                assert!(rid as u32 >= m.rid_base && (rid as u32) - m.rid_base < m.len);
+                assert!(sid == m.sid_base + (rid as u32 - m.rid_base));
+            }
+        }
+    }
 
     fn any_region() -> Region {
         Region {

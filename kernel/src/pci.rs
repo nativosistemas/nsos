@@ -323,14 +323,12 @@ impl Device {
     }
 
     /// Habilita decodificación de memoria y bus master (DMA).
-    #[cfg(target_arch = "x86_64")]
     pub fn enable_mem_and_dma(&self) {
         let cmd = config_read(self.bus, self.dev, self.func, 0x04);
         config_write(self.bus, self.dev, self.func, 0x04, cmd | 0x2 | 0x4);
     }
 
     /// BAR `i` si es de memoria de 32 bits: (base física, tamaño).
-    #[cfg(target_arch = "x86_64")]
     pub fn mem_bar32(&self, i: u8) -> Option<(u64, u64)> {
         let off = 0x10 + 4 * i;
         let bar = config_read(self.bus, self.dev, self.func, off);

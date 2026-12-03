@@ -965,15 +965,14 @@ pub fn run_cells() -> bool {
 /// Dispositivo `edu` de QEMU (1234:11e8): un motor de DMA entre la RAM y un
 /// búfer suyo de 4 KiB, que se programa con registros MMIO. Su DMA pasa por
 /// el IOMMU como el de cualquier dispositivo PCI.
-#[cfg(target_arch = "x86_64")]
 const EDU: (u16, u16) = (0x1234, 0x11e8);
 
 /// IOMMU (`tools/smoke-test.sh`, caso `iommu`: QEMU con `intel-iommu` y
 /// `edu`). El kernel le asigna a `edu` dos objetos de DMA y le pide copias:
 /// entre sus objetos funcionan; desde y hacia memoria del kernel, el IOMMU
 /// las bloquea y registra el fallo. Es la prueba en hardware (emulado) de
-/// `IommuModel.dma_only_own`.
-#[cfg(target_arch = "x86_64")]
+/// `IommuModel.dma_only_own`. En ARM64, lo mismo con el SMMU
+/// (`-M virt,iommu=smmuv3`).
 pub fn run_iommu() -> bool {
     kprintln!("ktest: IOMMU");
     let r = iommu_edu();
@@ -989,12 +988,11 @@ pub fn run_iommu() -> bool {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn iommu_edu() -> Result<(), &'static str> {
     use core::ptr::{read_volatile, write_volatile};
     check(
         crate::iommu::active(),
-        "no hay IOMMU (¿QEMU sin intel-iommu?)",
+        "no hay IOMMU (¿QEMU sin intel-iommu o sin iommu=smmuv3?)",
     )?;
     let dev = crate::pci::find(EDU.0, EDU.1).ok_or("no hay dispositivo edu")?;
     let (bar, _) = dev.mem_bar32(0).ok_or("edu sin BAR0 de memoria")?;
@@ -1094,7 +1092,14 @@ fn iommu_edu() -> Result<(), &'static str> {
         ours(&f1, secret) && ours(&f2, target),
         "el IOMMU no registró los fallos de edu",
     )?;
+    // Un fallo por dirección y motivo (QEMU registra uno por cada pedazo
+    // del DMA en el SMMU).
+    let mut seen: Vec<(u64, u8)> = Vec::new();
     for f in f1.iter().chain(&f2) {
+        if seen.contains(&(f.addr, f.reason)) {
+            continue;
+        }
+        seen.push((f.addr, f.reason));
         kprintln!(
             "  iommu: fallo de {:02x}:{:02x}.{} en {:#x} (motivo {:#x})",
             f.source.0,
@@ -1133,11 +1138,16 @@ fn iommu_edu() -> Result<(), &'static str> {
     kprintln!("  edu: objetos y tablas del dominio liberados ... ok");
     // El caso `iommu` del smoke corre con `intremap=on`: el remapeo tiene
     // que estar prendido.
-    check(
-        crate::arch::iommu::remapping(),
-        "el remapeo de interrupciones no se prendió",
-    )?;
-    iommu_inject(dev, regs)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        check(
+            crate::arch::iommu::remapping(),
+            "el remapeo de interrupciones no se prendió",
+        )?;
+        iommu_inject(dev, regs)?;
+    }
+    #[cfg(target_arch = "aarch64")]
+    iommu_msi_doorbell(dev, regs)?;
     Ok(())
 }
 
@@ -1247,6 +1257,63 @@ fn iommu_inject(dev: crate::pci::Device, regs: usize) -> Result<(), &'static str
     check(
         got == 0,
         "edu disparó la interrupción de una línea del IOAPIC",
+    )?;
+    drop(m);
+    crate::iommu::reclaim();
+    Ok(())
+}
+
+/// ARM64: una MSI es una escritura por DMA en el doorbell del GICv2m
+/// (`MSI_SETSPI_NS`, en `0x08020040` en QEMU `virt`) con el número de la
+/// SPI, y pasa por las tablas del dominio. `edu` escribe ahí la SPI 80 (la
+/// primera del GICv2m): el SMMU la bloquea porque el doorbell no está en su
+/// dominio.
+#[cfg(target_arch = "aarch64")]
+fn iommu_msi_doorbell(dev: crate::pci::Device, regs: usize) -> Result<(), &'static str> {
+    use core::ptr::{read_volatile, write_volatile};
+    const DOORBELL: u64 = 0x0802_0040;
+    const SPI: u32 = 80;
+    // SAFETY: registros de `edu` mapeados por `iommu_edu`.
+    let r32 = |off: usize| unsafe { read_volatile((regs + off) as *const u32) };
+    // SAFETY: ídem.
+    let w64 = |off: usize, v: u64| unsafe { write_volatile((regs + off) as *mut u64, v) };
+    const EDU_BUF: u64 = 0x40000;
+    let dma = |src: u64, dst: u64, to_ram: bool| -> Result<(), &'static str> {
+        w64(0x80, src);
+        w64(0x88, dst);
+        w64(0x90, 4);
+        w64(0x98, 1 | (to_ram as u64) << 1);
+        let t0 = time::now_ns();
+        while r32(0x98) & 1 != 0 {
+            if time::now_ns() - t0 > 3_000_000_000 {
+                return Err("edu no terminó el DMA");
+            }
+            core::hint::spin_loop();
+        }
+        Ok(())
+    };
+    crate::arch::gic::route_spi_edge(SPI);
+    let m = dev.dma_obj(1).ok_or("sin memoria para DMA")?;
+    // SAFETY: página del objeto `m`, en el HHDM.
+    unsafe { write_volatile(phys_to_virt(m.phys) as *mut u32, SPI) };
+    let before = crate::arch::trap::count(SPI);
+    dma(m.phys, EDU_BUF, false)?;
+    dma(EDU_BUF, DOORBELL, true)?;
+    let t0 = time::now_ns();
+    while time::now_ns() - t0 < 20_000_000 {
+        core::hint::spin_loop();
+    }
+    let got = crate::arch::trap::count(SPI) - before;
+    let f = crate::iommu::take_faults();
+    kprintln!(
+        "  edu: MSI al doorbell del GICv2m ... {} ({} fallos registrados)",
+        if got == 0 { "bloqueada" } else { "LLEGÓ" },
+        f.len()
+    );
+    crate::arch::gic::disable(SPI);
+    check(
+        got == 0,
+        "edu disparó una interrupción por el doorbell de MSI",
     )?;
     drop(m);
     crate::iommu::reclaim();

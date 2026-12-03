@@ -6,6 +6,7 @@
 
 pub mod cpu;
 pub mod gic;
+pub mod iommu;
 pub mod paging;
 pub mod platform;
 pub mod serial;
