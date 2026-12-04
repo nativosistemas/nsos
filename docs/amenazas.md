@@ -38,6 +38,7 @@ físico.
 | Una interrupción va solo al driver de su línea, no satura la CPU y no se pierde | Una línea, un dueño (`IrqClaims`); la capacidad `Irq` sin `GRANT` ni `DUPLICATE`; el kernel enmascara al entregar y solo `irq_ack` con `CONTROL` desenmascara; al morir el dueño la línea queda enmascarada | Lean: `IrqModel.no_storm`, `no_lost_irq`, `ack_needs_owner`, `unowned_silent`, `claim_exclusive` (4 mutaciones las rompen); Kani: `claims_exclusive`, `intx_any`; `virtcon` intenta copiar y mandar su `Irq`; `intruso`: `irq_ack` sin capacidad, de un canal y de una memoria; ktest y los tests de migración y almacén exigen interrupciones reales |
 | Una cell solo toca el hardware que se le dio | `IoPorts` con desplazamientos relativos al rango; sin acceso a puertos fuera de él. En ARM64 el kernel asigna él mismo los BAR de E/S, y el acceso pasa por la ventana de E/S mapeada | `intruso`: puertos sin capacidad, con objetos de otro tipo. Kani: `io_ranges_disjoint` (dos rangos asignados nunca se solapan y caben en la ventana) y `pio_access_in_range` (el acceso cae entero en el rango y en la ventana) |
 | Un device tree roto o malicioso no rompe el kernel ni lo hace mapear memoria propia o de una cell como dispositivo (ARM64) | Lector sin índices sin verificar (`kcore::fdt`); toda región de dispositivo (UART, GIC, ECAM, ventana de E/S) se descarta si, redondeada a páginas, toca alguna región no reservada del mapa de memoria (`platform::mmio_allowed`) | Kani: `token_any`, `new_any`, `read_cells_any`, `reg_entry_any`, `translate_any` (sin pánicos, cada token avanza: todo recorrido termina), `mmio_never_touches_ram`, `ecam_addr_in_region`; tests en el host con cada byte de un árbol alterado, cada truncamiento y miles de árboles al azar (el iterador de nodos no entra en Kani); fuzz `fdt`: abrir y recorrer cualquier blob |
+| Un servidor SSH hostil alcanza, como mucho, la cell `ssh`; la clave del servidor se muestra y se acepta antes de mandar la contraseña, y la contraseña no se muestra | El cliente SSH (`crates/ssh`, sobre `sunset`) corre en una cell propia con tres capacidades: su terminal (cuya otra punta es la consola), la conexión TCP ya abierta y la configuración de solo lectura; no tiene el canal de pedidos de `red` ni la terminal de verdad. La consola le pasa el teclado sin esperar, como el kernel a ella. La huella SHA-256 de la clave se muestra y se pregunta antes de autenticarse; la contraseña se lee sin eco y su búfer se pone en cero | Modelo de capacidades (`no_forging`) y los flujos `terminal` y `tcp_data` (`Contract.terminal_is_stream`, `tcpData_is_stream`): no hay contratos nuevos. Kani: `base64_any`, `escape_any`. Tests en el host contra un servidor de `sunset`; fuzz `ssh`. QEMU (`tools/ssh-test.py`, x86_64 y ARM64, servidor paramiko): con `n` el servidor no ve intentos, la huella es la de su clave, la contraseña no aparece en pantalla, `~.` corta y la consola sigue viva; aceptar sin preguntar, ignorar `~.` o mostrar la contraseña lo hacen fallar |
 | La syscall `random` nunca da números de un generador sin entropía suficiente, ni escribe fuera del buffer de la cell | HMAC_DRBG (`kcore::drbg`) instanciado solo con 256 bits acreditados de fuentes de hardware (como mucho 8 por byte); sin eso, `Unsupported`; la salida pasa por `usercopy` | Vectores del NIST (480); Kani: `unseeded_gives_nothing`, `generate_limits`, `entropy_any`; ktest y `intruso` (números distintos, puntero al kernel, largo de más); arranque con `sin-azar` en `make smoke`/`smoke-arm`: ninguna cell recibe números |
 | Un fallo de una cell no afecta al kernel ni a las demás | Excepción en anillo 3 → se termina la cell, se cierran sus capacidades y se libera su memoria | `fragil`, `intruso`; ktest verifica que no se pierden marcos |
 | Una cell no deja sin memoria a otra, ni sin heap al kernel | Cuota por supervisor (`kernel/src/quota.rs`), con dos recursos que siguen las mismas reglas: los marcos y la memoria del kernel (512 B de heap por marco de cuota; el heap es una novena parte de la RAM libre). Lo que el kernel gasta por una cell (pila de kernel, CSpace, mensajes encolados, canales, mapeos) se cobra a la segunda. Cada marco de una cell (imagen, pila, tablas, objetos `Memory`) se cobra a su cuota; `cell_spawn` separa la de la hija de la cuota de quien la crea; al morir, lo disponible vuelve al supervisor y lo que sigue en uso pasa a ser suyo. Los marcos libres alcanzan siempre para todas las cuotas disponibles | Lean: `QuotaModel.step_inv`, `no_starvation`, `run_conserves` (3 mutaciones lo rompen). Kani: `charge_any`, `refund_any`, `split_any`, `absorb_any` (`kcore::quota` hace exactamente los pasos del modelo). QEMU: `glotona` pide objetos de 1 MiB hasta `NoMemory` y se frena en su cuota (sin cuotas se lleva 215 MiB); `charlatana` encola mensajes a sí misma hasta `NoMemory` y se frena en su memoria del kernel (678 mensajes; sin cobrarlos, 12 928); ktest comprueba que las dos cuotas vuelven enteras a la cuenta del kernel |
@@ -298,6 +299,17 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
     mezcla entropía nueva entre resiembras (tiempos de interrupciones, por
     ejemplo).
 
+18. **SSH: sin `known_hosts` y con `sunset` de confianza.** La consola
+    muestra la huella de la clave del servidor y pregunta cada vez: no hay
+    dónde recordar las claves entre arranques, así que la defensa contra
+    alguien en el medio es que la persona compare la huella. La pila SSH
+    (`sunset`) y su criptografía (`curve25519-dalek`, `chacha20`, `aes`,
+    `sha2`) no están verificadas aquí; si un servidor hostil rompiera esa
+    pila, alcanza la cell `ssh` (su conexión y su terminal), no el resto. La
+    criptografía corre sin SIMD y sin garantías de tiempo constante más allá
+    de las de esas bibliotecas. Solo contraseña; la contraseña pasa por la
+    consola (que relaya el teclado) y por la cell `ssh`.
+
 ## Supuestos de confianza
 
 * El kernel (con su `unsafe` registrado) es correcto en lo que no está
@@ -308,6 +320,8 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
   punto 13).
 * El firmware (UEFI y su device tree) es de confianza en lo que no se
   valida (ver punto 11).
+* La pila SSH `sunset` y sus bibliotecas de criptografía hacen lo que
+  dicen (ver punto 18).
 * El supervisor `init` recibe las imágenes del kernel y decide qué crear:
   quien controle `init` controla qué corre.
 

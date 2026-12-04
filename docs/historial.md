@@ -670,3 +670,27 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   minutos con 4,5 GB). Para Kani, el HMAC es uno de juguete
   (`cfg(kani)`): lo que demuestra son las reglas del generador, y el HMAC
   de verdad lo prueban los vectores.
+
+## SSH desde la consola (hecho)
+
+* Último paso de la línea «SSH desde una consola de nsos»: `ssh
+  usuario@ip [puerto]` en la consola ([ssh.md](ssh.md)).
+* `crates/ssh`: la sesión del cliente sobre `sunset` 0.6 (sin heap, sin E/S
+  propia): huella SHA-256 de la clave del servidor (como `ssh-keygen -lf`)
+  que se pregunta cada vez, contraseña sin eco (tres intentos, el búfer a
+  cero), shell con terminal y el escape `~.`. Probada en el host contra un
+  servidor de sunset en memoria; Kani `base64_any` y `escape_any` (cuatro
+  mutaciones); fuzz `ssh`.
+* Cell `ssh`: corre la sesión con su terminal, la conexión TCP ya abierta y
+  la configuración, nada más. La consola pide la conexión a `red`, la
+  arranca con la imagen que le da el kernel (slot 3, solo si hay red) y le
+  hace de kernel: el teclado sin esperar, lo que escribe tal cual.
+* `nsos-rt`: `memory` (búferes grandes en objetos `Memory`, la pila es de
+  64 KiB) y el backend `custom` de `getrandom` con la syscall `random`.
+* La criptografía de las cells se compila sin SIMD (`tools/cell-rustflags`):
+  las cells son *soft-float*, el kernel no guarda registros SSE/NEON, y con
+  SIMD rustc además se cae al compilar para `x86_64-unknown-none`.
+* `tools/ssh-test.py` (en `make smoke` y `make smoke-arm`): un servidor
+  paramiko en el host; clave rechazada, contraseñas malas, la buena con la
+  shell y `~.`, y el servidor que cierra. Aceptar la clave sin preguntar,
+  ignorar `~.` o mostrar la contraseña lo hacen fallar (también en el host).

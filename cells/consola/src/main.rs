@@ -9,18 +9,26 @@
 //! Capacidad de arranque 2, si hay red: el canal de pedidos de la cell `red`
 //! (cliente del contrato `tcp`). Sin él, la consola no tiene red.
 //!
+//! Capacidad de arranque 3, si hay red: la imagen de la cell `ssh`, que
+//! arranca el comando `ssh` (ver `docs/ssh.md`).
+//!
 //! Edición mínima: letras ASCII, borrar (`DEL` o `BS`) y Enter (`CR` o `LF`).
 //! Comandos: `ayuda`, `eco <texto>`, `tiempo`, `tcp <ip> <puerto> <texto>`,
-//! `limpiar`, `salir`.
+//! `ssh usuario@ip [puerto]`, `limpiar`, `salir`.
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
 
-use nsos_rt::abi::cap::signals;
+use nsos_rt::abi::cap::{signals, CapHandle};
+use nsos_rt::abi::syscall::{cell_state, flags::NONBLOCK, WAIT_FOREVER};
+use nsos_rt::abi::Rights;
 use nsos_rt::contract::protocols::{tcp, tcp_data, terminal};
-use nsos_rt::contract::{Bytes, Chan, RecvError};
-use nsos_rt::{bootstrap, clock_ns, wait, wait_item, Sys};
+use nsos_rt::contract::{Bytes, Chan, RecvError, TrySendError};
+use nsos_rt::{
+    bootstrap, cap_drop, cap_dup, cell_kill, cell_spawn_with_quota, cell_status,
+    channel_create_for, clock_ns, mem_create, mem_map, mem_unmap, wait, wait_item, Sys,
+};
 
 type Term = Chan<Sys, terminal::client::Open>;
 type Tcp = Chan<Sys, tcp::client::Ready>;
@@ -123,6 +131,7 @@ impl Shell {
                     "comandos:\n  ayuda          esta lista\n  eco <texto>    repite el texto\n  \
                      tiempo         hace cuánto arrancó nsos\n  \
                      tcp <ip> <puerto> <texto>  manda el texto por TCP y muestra la respuesta\n  \
+                     ssh <usuario>@<ip> [puerto]  se conecta por SSH (~. corta)\n  \
                      limpiar        borra la pantalla\n  \
                      salir          termina la consola\n"
                         .as_bytes(),
@@ -146,6 +155,7 @@ impl Shell {
                 self.out(b" s\n");
             }
             b"tcp" => self.tcp(arg),
+            b"ssh" => self.ssh(arg),
             b"limpiar" => {
                 self.out(b"\x1b[2J\x1b[H");
             }
@@ -164,27 +174,17 @@ impl Shell {
 }
 
 impl Shell {
-    /// `tcp <ip> <puerto> <texto>`: se conecta, manda el texto (con un salto
-    /// de línea), muestra lo que llegue en unos segundos y cierra.
-    fn tcp(&mut self, arg: &[u8]) {
-        let mut words = arg.splitn(3, |&c| c == b' ');
-        let (Some(ip), Some(port), text) = (
-            words.next().and_then(parse_ip),
-            words.next().and_then(parse_port),
-            words.next().unwrap_or(&[]),
-        ) else {
-            self.out("uso: tcp <ip> <puerto> <texto>\n".as_bytes());
-            return;
-        };
+    /// Pide a `red` una conexión TCP. Si no se puede, lo dice y `None`.
+    fn connect(&mut self, ip: [u8; 4], port: u16) -> Option<Data> {
         let Some(net) = self.net.take() else {
             self.out("no hay red\n".as_bytes());
-            return;
+            return None;
         };
         let reply = match net.send(tcp::Connect { addr: ip, port }) {
             Ok(c) => c.recv(),
             Err(_) => {
                 self.out("la red se fue\n".as_bytes());
-                return;
+                return None;
             }
         };
         let data = match reply {
@@ -197,12 +197,30 @@ impl Shell {
                 self.out("conexión rechazada (código ".as_bytes());
                 self.out_num(r.code as u64);
                 self.out(b")\n");
-                return;
+                return None;
             }
             Err(_) => {
                 self.out("la red se fue\n".as_bytes());
-                return;
+                return None;
             }
+        };
+        Some(data)
+    }
+
+    /// `tcp <ip> <puerto> <texto>`: se conecta, manda el texto (con un salto
+    /// de línea), muestra lo que llegue en unos segundos y cierra.
+    fn tcp(&mut self, arg: &[u8]) {
+        let mut words = arg.splitn(3, |&c| c == b' ');
+        let (Some(ip), Some(port), text) = (
+            words.next().and_then(parse_ip),
+            words.next().and_then(parse_port),
+            words.next().unwrap_or(&[]),
+        ) else {
+            self.out("uso: tcp <ip> <puerto> <texto>\n".as_bytes());
+            return;
+        };
+        let Some(data) = self.connect(ip, port) else {
+            return;
         };
         self.out("conectado\n".as_bytes());
         let mut line = [0u8; LINE_MAX + 1];
@@ -244,6 +262,155 @@ impl Shell {
         }
         self.out("(fin del plazo; cierro)\n".as_bytes());
     }
+}
+
+/// Cuota de memoria de la cell `ssh`, en marcos (4 MiB): la imagen, los
+/// dos búferes de paquetes de 36 KiB y lo que pida `sunset`.
+const SSH_QUOTA: u64 = 1024;
+/// Dónde mapea la consola, un momento, la configuración de la cell `ssh`.
+const SSH_CONFIG_VADDR: u64 = 0x3000_0000;
+/// Largo máximo del usuario.
+const USER_MAX: usize = 64;
+
+type Relay = Chan<Sys, terminal::server::Open>;
+
+impl Shell {
+    /// `ssh usuario@ip [puerto]`: abre la conexión, arranca la cell `ssh`
+    /// con ella y le pasa el teclado hasta que termine (ver `docs/ssh.md`).
+    /// La cell no tiene más que esa conexión, su terminal y la
+    /// configuración: lo que mande un servidor hostil lo parsea ella.
+    fn ssh(&mut self, arg: &[u8]) {
+        let mut words = arg.split(|&c| c == b' ').filter(|w| !w.is_empty());
+        let target = words.next().unwrap_or(&[]);
+        let port = match words.next() {
+            None => Some(22),
+            Some(p) => parse_port(p),
+        };
+        let at = target.iter().position(|&c| c == b'@');
+        let (Some(at), Some(port), None) = (at, port, words.next()) else {
+            self.out("uso: ssh usuario@ip [puerto]\n".as_bytes());
+            return;
+        };
+        let (user, host) = (&target[..at], &target[at + 1..]);
+        let Some(ip) = parse_ip(host) else {
+            self.out("uso: ssh usuario@ip [puerto]\n".as_bytes());
+            return;
+        };
+        if user.is_empty() || user.len() > USER_MAX || !user.iter().all(|c| c.is_ascii_graphic()) {
+            self.out("usuario inválido\n".as_bytes());
+            return;
+        }
+        let Some(cfg) = config(user, host) else {
+            self.out("ssh: sin memoria\n".as_bytes());
+            return;
+        };
+        let Some(data) = self.connect(ip, port) else {
+            let _ = cap_drop(cfg);
+            return;
+        };
+        let Ok((theirs, mine)) = channel_create_for(terminal::ID) else {
+            let _ = cap_drop(cfg);
+            self.out("ssh: sin memoria\n".as_bytes());
+            return;
+        };
+        let Ok(relay) = Relay::open(Sys, mine) else {
+            let _ = cap_drop(cfg);
+            let _ = cap_drop(theirs);
+            return;
+        };
+        let cell =
+            match cell_spawn_with_quota(bootstrap(3), &[theirs, data.into_raw(), cfg], SSH_QUOTA) {
+                Ok(c) => c,
+                Err(_) => {
+                    // Las capacidades que no se movieron se sueltan al terminar
+                    // la consola; acá no quedan referencias a ellas.
+                    self.out("ssh: no pude arrancar la cell ssh\n".as_bytes());
+                    return;
+                }
+            };
+        self.relay(relay, cell);
+        let _ = cap_drop(cell);
+    }
+
+    /// Hace de kernel para la cell `ssh`: le manda el teclado sin esperar
+    /// (si su cola está llena, las teclas se pierden, como con el kernel) y
+    /// escribe lo que ella escribe, hasta que termine.
+    fn relay(&mut self, relay: Relay, cell: CapHandle) {
+        let mut relay = Some(relay);
+        loop {
+            // Si terminó antes de leer su cola, lo que escribió ya está ahí.
+            let exited = cell_status(cell, NONBLOCK).is_ok_and(|s| s.state != cell_state::RUNNING);
+            // Lo que escribió la cell.
+            while let Some(r) = relay.take() {
+                match r.try_recv() {
+                    Ok(terminal::server::recv::Open::Out(r, m)) => {
+                        relay = Some(r);
+                        if !self.out(m.data.as_slice()) {
+                            return;
+                        }
+                    }
+                    Err(RecvError::WouldBlock(r)) => {
+                        relay = Some(r);
+                        break;
+                    }
+                    Err(RecvError::Violation { chan, .. }) => relay = Some(chan),
+                    // La cell terminó y no queda nada por leer.
+                    Err(RecvError::Failed(_)) => {}
+                }
+            }
+            if exited {
+                return;
+            }
+            let Some(t) = &self.term else { return };
+            let mut items = [
+                wait_item(t.handle(), signals::READABLE | signals::PEER_CLOSED),
+                wait_item(cell, signals::CELL_EXITED),
+                match &relay {
+                    Some(r) => wait_item(r.handle(), signals::READABLE | signals::PEER_CLOSED),
+                    None => wait_item(cell, signals::CELL_EXITED),
+                },
+            ];
+            let _ = wait(&mut items, WAIT_FOREVER);
+            // El teclado, a la cell.
+            let Some(t) = self.term.take() else { return };
+            match t.try_recv() {
+                Ok(terminal::client::recv::Open::Keys(t, k)) => {
+                    self.term = Some(t);
+                    if let Some(r) = relay.take() {
+                        relay = match r.try_send(terminal::Keys { data: k.data }) {
+                            Ok(r) => Some(r),
+                            Err(TrySendError::Full(r)) => Some(r),
+                            Err(TrySendError::Failed(_)) => None,
+                        };
+                    }
+                }
+                Err(RecvError::WouldBlock(t)) | Err(RecvError::Violation { chan: t, .. }) => {
+                    self.term = Some(t)
+                }
+                Err(RecvError::Failed(_)) => {
+                    let _ = cell_kill(cell);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// La configuración de la cell `ssh` (`usuario\nhost`), en un objeto de
+/// memoria que ella solo puede leer.
+fn config(user: &[u8], host: &[u8]) -> Option<CapHandle> {
+    let m = mem_create(4096).ok()?;
+    let Ok(map) = mem_map(m, SSH_CONFIG_VADDR, Rights::READ | Rights::WRITE) else {
+        let _ = cap_drop(m);
+        return None;
+    };
+    map.write_bytes(0, user);
+    map.write_u8(user.len(), b'\n');
+    map.write_bytes(user.len() + 1, host);
+    let _ = mem_unmap(map);
+    let ro = cap_dup(m, Rights::READ | Rights::GRANT);
+    let _ = cap_drop(m);
+    ro.ok()
 }
 
 /// `a.b.c.d`.

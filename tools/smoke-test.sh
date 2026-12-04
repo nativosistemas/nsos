@@ -111,6 +111,16 @@ if [[ $# -eq 0 ]]; then
     }
     tail -n 1 "$log"
 fi
+# Cliente SSH contra un servidor paramiko en el host (una vez por
+# arquitectura). Ver tools/ssh-test.py; hace falta `pip install paramiko`.
+if [[ $# -eq 0 ]]; then
+    log="$ROOT/build/$ARCH-ssh.log"
+    "$ROOT/tools/ssh-test.py" >"$log" 2>&1 || {
+        cat "$log"
+        exit 1
+    }
+    tail -n 1 "$log"
+fi
 # Almacenamiento propio (una vez, con BIOS en x86_64): ver tools/store-test.sh.
 if [[ $# -eq 0 ]]; then
     log="$ROOT/build/almacen.log"

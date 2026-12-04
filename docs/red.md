@@ -21,7 +21,8 @@ eco: hola
 
 Una cell solo usa la red si tiene un canal `tcp` (o el de una conexión): las
 capacidades no se fabrican. Hoy lo tiene la consola (`tcp <ip> <puerto>
-<texto>`).
+<texto>`), que le pasa una conexión ya abierta a la cell `ssh`
+([ssh.md](ssh.md)).
 
 ## Sin esperar a nadie
 
@@ -52,8 +53,8 @@ tools/run-qemu.sh -netdev user,id=n0 -device virtio-net-pci,netdev=n0,romfile=
 * Sin DHCP ni DNS: la IP es fija y las direcciones van en números.
 * Solo conexiones salientes desde la consola; `red` ya sabe escuchar
   (`Net::listen`), pero todavía no hay contrato para eso.
-* Sin cifrado: lo que va por TCP va en claro. Para eso es SSH, el paso
-  siguiente.
+* Sin cifrado: lo que va por TCP va en claro. Para eso está `ssh`
+  ([ssh.md](ssh.md)).
 * `red` ve todo el tráfico de sus clientes: es de confianza para ellos (no
   para el resto del sistema).
 * En la Raspberry Pi 4 todavía no hay red: falta el driver de su Ethernet.

@@ -9,3 +9,11 @@ license.workspace = true
 [dependencies]
 nsos-abi = { path = "../../crates/abi" }
 nsos-contract = { path = "../../crates/contract" }
+# Para cells con crates que piden números al azar con `getrandom` (la cell
+# `ssh`): el backend `custom` sale de la syscall `random`. Hay que compilar
+# con `--cfg getrandom_backend="custom"` (lo hacen build-image.sh y make
+# lint).
+getrandom = { version = "0.4", optional = true }
+
+[features]
+getrandom = ["dep:getrandom"]

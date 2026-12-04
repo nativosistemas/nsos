@@ -1,0 +1,18 @@
+[package]
+name = "nsos-ssh"
+description = "Cliente SSH de la cell ssh sobre sunset: sesión sin E/S, huella de la clave del servidor, escape ~. (testeable en el host)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+sunset = { version = "=0.6.0", default-features = false }
+heapless = "0.9"
+nsos-link = { path = "../link" }
+
+[dev-dependencies]
+getrandom = "0.4"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

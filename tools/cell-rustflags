@@ -1,0 +1,1 @@
+-C relocation-model=static --cfg getrandom_backend="custom" --cfg curve25519_dalek_backend="serial" --cfg poly1305_backend="soft" --cfg chacha20_force_soft --cfg aes_backend="soft" --cfg sha2_256_backend="soft" --cfg sha2_512_backend="soft"

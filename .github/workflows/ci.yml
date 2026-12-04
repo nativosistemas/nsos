@@ -17,6 +17,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 xorriso ovmf
+          # El servidor SSH de tools/ssh-test.py.
+          pip install --break-system-packages -q paramiko==5.1.0
       - name: Lint
         run: make lint
       - name: Tests unitarios
@@ -53,6 +55,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 xorriso ovmf
+          # El servidor SSH de tools/ssh-test.py.
+          pip install --break-system-packages -q paramiko==5.1.0
       - name: Habilitar KVM
         run: |
           if [ -e /dev/kvm ]; then
@@ -92,6 +96,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-arm qemu-efi-aarch64 mtools dosfstools
+          # El servidor SSH de tools/ssh-test.py.
+          pip install --break-system-packages -q paramiko==5.1.0
       - name: Arranque en QEMU virt (aarch64, UEFI)
         env:
           CAOS_SEED: ${{ github.run_id }}

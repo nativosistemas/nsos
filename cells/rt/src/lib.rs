@@ -379,6 +379,39 @@ pub fn mem_map(h: CapHandle, vaddr: u64, rights: Rights) -> SysResult<Mapped> {
     })
 }
 
+/// Dónde [`memory`] mapea sus regiones (lejos de las direcciones fijas que
+/// usan las cells, entre 0x2000_0000 y 0x6000_0000).
+const MEMORY_BASE: u64 = 0x10_0000_0000;
+/// Tope de [`memory`] (64 GiB de direcciones; la cuota limita mucho antes).
+const MEMORY_END: u64 = 0x20_0000_0000;
+static MEMORY_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(MEMORY_BASE);
+
+/// Memoria propia de la cell, a cero, para búferes grandes que no entran en
+/// la pila (64 KiB): crea un objeto `Memory` de `len` bytes (redondeado a
+/// páginas, de la cuota de la cell) y lo mapea de lectura y escritura en
+/// una dirección que no usa nadie más. Dura lo que dura la cell.
+///
+/// La capacidad queda en el CSpace pero no se devuelve: nadie más la tiene,
+/// así que el slice es el único acceso (salvo que la cell, con syscalls
+/// crudas, la duplique y la vuelva a mapear: eso sí sería un alias).
+pub fn memory(len: usize) -> SysResult<&'static mut [u8]> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let size = (len as u64).div_ceil(4096).max(1) * 4096;
+    // Cada región ocupa su tamaño más una página de guarda sin mapear.
+    let at = MEMORY_NEXT.fetch_add(size + 4096, Relaxed);
+    if at.checked_add(size).is_none_or(|end| end > MEMORY_END) {
+        return Err(Error::NoMemory);
+    }
+    let h = mem_create(size as usize)?;
+    let m = mem_map(h, at, Rights::READ | Rights::WRITE)?;
+    // SAFETY: el kernel acaba de mapear `[at, at + size)` de lectura y
+    // escritura en esta cell, con un objeto nuevo (a cero) que nadie más
+    // tiene; `MEMORY_NEXT` no repite direcciones, así que ningún otro slice
+    // de `memory` se solapa con este. El mapeo no se quita nunca (la
+    // capacidad no sale de acá).
+    Ok(unsafe { core::slice::from_raw_parts_mut(m.base as *mut u8, len) })
+}
+
 /// Quita el mapeo `m` (el objeto entero). La capacidad sigue siendo de la
 /// cell: se puede volver a mapear. Usar después una copia de `m` es un fallo
 /// de página y el kernel termina la cell (nunca toca memoria ajena).
@@ -499,6 +532,21 @@ pub fn random_bytes(buf: &mut [u8]) -> Result<(), Error> {
         decode_ret(r)?;
     }
     Ok(())
+}
+
+/// Backend de `getrandom` (feature `getrandom`): la syscall `random`. Sin
+/// entropía en el kernel devuelve error y quien lo usó no tiene números
+/// (sunset, por ejemplo, no conecta).
+#[cfg(feature = "getrandom")]
+#[unsafe(no_mangle)]
+unsafe extern "Rust" fn __getrandom_v03_custom(
+    dest: *mut u8,
+    len: usize,
+) -> Result<(), getrandom::Error> {
+    // SAFETY: `getrandom` llama con un puntero válido para escribir `len`
+    // bytes (su contrato del backend `custom`) y no lo usa mientras tanto.
+    let buf = unsafe { core::slice::from_raw_parts_mut(dest, len) };
+    random_bytes(buf).map_err(|_| getrandom::Error::UNSUPPORTED)
 }
 
 /// 64 bits al azar del generador del kernel, o `None` si no hay

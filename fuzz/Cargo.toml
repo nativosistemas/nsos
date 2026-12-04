@@ -16,6 +16,7 @@ nsos-kcore = { path = "../crates/kcore" }
 nsos-link = { path = "../crates/link" }
 nsos-store = { path = "../crates/store" }
 nsos-tcpip = { path = "../crates/tcpip" }
+nsos-ssh = { path = "../crates/ssh" }
 
 [workspace]
 members = ["."]
@@ -75,6 +76,13 @@ bench = false
 [[bin]]
 name = "frag"
 path = "fuzz_targets/frag.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh"
+path = "fuzz_targets/ssh.rs"
 test = false
 doc = false
 bench = false

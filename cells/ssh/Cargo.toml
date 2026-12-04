@@ -1,0 +1,16 @@
+[package]
+name = "cell-ssh"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ssh"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+nsos-rt = { path = "../rt", features = ["getrandom"] }
+nsos-ssh = { path = "../../crates/ssh" }
