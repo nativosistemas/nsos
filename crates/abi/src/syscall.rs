@@ -21,6 +21,12 @@ pub enum Syscall {
     Exit = 2,
     /// `clock_monotonic() -> ns`.
     ClockMonotonic = 3,
+    /// `random(ptr, len) -> len`: llena `[ptr, ptr + len)` con bytes al
+    /// azar del generador del kernel (HMAC_DRBG). Como mucho
+    /// [`MAX_RANDOM`] bytes por llamada (si no, `InvalidArgs`). Si el kernel
+    /// no juntó entropía suficiente de fuentes de hardware, `Unsupported`:
+    /// nunca devuelve números débiles.
+    Random = 4,
 
     // ---- Capacidades (1x) ----
     /// `cap_dup(h, rights_mask) -> h2`: copia atenuada (requiere `DUPLICATE`).
@@ -104,6 +110,7 @@ impl Syscall {
             1 => Yield,
             2 => Exit,
             3 => ClockMonotonic,
+            4 => Random,
             10 => CapDup,
             11 => CapDrop,
             12 => CapInfo,
@@ -127,6 +134,9 @@ impl Syscall {
         })
     }
 }
+
+/// Bytes como máximo por llamada a `random`.
+pub const MAX_RANDOM: usize = 256;
 
 /// Salida de `mem_info`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

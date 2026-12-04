@@ -63,6 +63,35 @@ pub fn counter() -> u64 {
     read_sysreg!("cntvct_el0")
 }
 
+/// ¿La CPU tiene `RNDR` (`ID_AA64ISAR0_EL1` bits [63:60] ≥ 1)?
+pub fn has_rndr() -> bool {
+    read_sysreg!("id_aa64isar0_el1") >> 60 != 0
+}
+
+/// 64 bits de `RNDR`, o `None` si la CPU no entregó en varios intentos
+/// (`RNDR` avisa con `NZCV = 0b0100` que no tiene un número ahora). Solo
+/// llamar si [`has_rndr`]: si no, es una instrucción indefinida.
+pub fn rndr() -> Option<u64> {
+    for _ in 0..16 {
+        let (v, ok): (u64, u64);
+        // SAFETY: solo lee el registro `RNDR` (`s3_3_c2_c4_0`) y las
+        // banderas; quien llama comprobó con `has_rndr` que existe.
+        unsafe {
+            asm!(
+                "mrs {v}, s3_3_c2_c4_0",
+                "cset {ok}, ne",
+                v = out(reg) v,
+                ok = out(reg) ok,
+                options(nomem, nostack)
+            )
+        };
+        if ok == 1 {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// Frecuencia del contador en Hz.
 pub fn counter_hz() -> u64 {
     read_sysreg!("cntfrq_el0")

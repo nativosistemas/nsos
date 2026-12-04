@@ -38,6 +38,7 @@ físico.
 | Una interrupción va solo al driver de su línea, no satura la CPU y no se pierde | Una línea, un dueño (`IrqClaims`); la capacidad `Irq` sin `GRANT` ni `DUPLICATE`; el kernel enmascara al entregar y solo `irq_ack` con `CONTROL` desenmascara; al morir el dueño la línea queda enmascarada | Lean: `IrqModel.no_storm`, `no_lost_irq`, `ack_needs_owner`, `unowned_silent`, `claim_exclusive` (4 mutaciones las rompen); Kani: `claims_exclusive`, `intx_any`; `virtcon` intenta copiar y mandar su `Irq`; `intruso`: `irq_ack` sin capacidad, de un canal y de una memoria; ktest y los tests de migración y almacén exigen interrupciones reales |
 | Una cell solo toca el hardware que se le dio | `IoPorts` con desplazamientos relativos al rango; sin acceso a puertos fuera de él. En ARM64 el kernel asigna él mismo los BAR de E/S, y el acceso pasa por la ventana de E/S mapeada | `intruso`: puertos sin capacidad, con objetos de otro tipo. Kani: `io_ranges_disjoint` (dos rangos asignados nunca se solapan y caben en la ventana) y `pio_access_in_range` (el acceso cae entero en el rango y en la ventana) |
 | Un device tree roto o malicioso no rompe el kernel ni lo hace mapear memoria propia o de una cell como dispositivo (ARM64) | Lector sin índices sin verificar (`kcore::fdt`); toda región de dispositivo (UART, GIC, ECAM, ventana de E/S) se descarta si, redondeada a páginas, toca alguna región no reservada del mapa de memoria (`platform::mmio_allowed`) | Kani: `token_any`, `new_any`, `read_cells_any`, `reg_entry_any`, `translate_any` (sin pánicos, cada token avanza: todo recorrido termina), `mmio_never_touches_ram`, `ecam_addr_in_region`; tests en el host con cada byte de un árbol alterado, cada truncamiento y miles de árboles al azar (el iterador de nodos no entra en Kani); fuzz `fdt`: abrir y recorrer cualquier blob |
+| La syscall `random` nunca da números de un generador sin entropía suficiente, ni escribe fuera del buffer de la cell | HMAC_DRBG (`kcore::drbg`) instanciado solo con 256 bits acreditados de fuentes de hardware (como mucho 8 por byte); sin eso, `Unsupported`; la salida pasa por `usercopy` | Vectores del NIST (480); Kani: `unseeded_gives_nothing`, `generate_limits`, `entropy_any`; ktest y `intruso` (números distintos, puntero al kernel, largo de más); arranque con `sin-azar` en `make smoke`/`smoke-arm`: ninguna cell recibe números |
 | Un fallo de una cell no afecta al kernel ni a las demás | Excepción en anillo 3 → se termina la cell, se cierran sus capacidades y se libera su memoria | `fragil`, `intruso`; ktest verifica que no se pierden marcos |
 | Una cell no deja sin memoria a otra, ni sin heap al kernel | Cuota por supervisor (`kernel/src/quota.rs`), con dos recursos que siguen las mismas reglas: los marcos y la memoria del kernel (512 B de heap por marco de cuota; el heap es una novena parte de la RAM libre). Lo que el kernel gasta por una cell (pila de kernel, CSpace, mensajes encolados, canales, mapeos) se cobra a la segunda. Cada marco de una cell (imagen, pila, tablas, objetos `Memory`) se cobra a su cuota; `cell_spawn` separa la de la hija de la cuota de quien la crea; al morir, lo disponible vuelve al supervisor y lo que sigue en uso pasa a ser suyo. Los marcos libres alcanzan siempre para todas las cuotas disponibles | Lean: `QuotaModel.step_inv`, `no_starvation`, `run_conserves` (3 mutaciones lo rompen). Kani: `charge_any`, `refund_any`, `split_any`, `absorb_any` (`kcore::quota` hace exactamente los pasos del modelo). QEMU: `glotona` pide objetos de 1 MiB hasta `NoMemory` y se frena en su cuota (sin cuotas se lleva 215 MiB); `charlatana` encola mensajes a sí misma hasta `NoMemory` y se frena en su memoria del kernel (678 mensajes; sin cobrarlos, 12 928); ktest comprueba que las dos cuotas vuelven enteras a la cuenta del kernel |
 | Una cell con reserva de CPU la recibe, hagan lo que hagan las demás | Reserva por supervisor en unidades de 10 ms por segundo (`quota::Account`): `cell_spawn` la separa de la de quien la crea y vuelve al morir, así que las reservas nunca suman más que el período (el kernel se guarda 10 unidades). El scheduler mide lo que corre cada cell en cada cambio de contexto y le da la CPU primero a quien todavía tiene reserva en el período; lo que sobra se reparte en round-robin | Lean: `CpuModel.reserved` (si las reservas suman como mucho el período, quien quiere correr todo el período recibe toda su reserva, elija lo que elija el scheduler entre las que tienen reserva; 3 mutaciones lo rompen); el reparto de reservas es una instancia de `QuotaModel`. Kani: `spawn_quota_any`. QEMU: `puntual` con 40 unidades corre más del 34 % del tiempo con 6 `acaparadora` girando (unas 540 milésimas; sin reservas, unas 125); ktest `cuotas: la reserva de CPU al repartir y al morir`: la reserva que vuelve al morir una hija cuenta recién desde el período siguiente, y el scheduler ve la reserva de cada cuenta aunque no tome su lock (4 mutaciones lo rompen) |
@@ -199,12 +200,10 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    el blob no lo haga entrar en pánico, pero cree en *qué* hay en cada
    dirección (que el PL011 sea un PL011, que la región ECAM sea PCI). Un
    firmware malo puede igual describir mal la máquina (negación de
-   servicio) o esconder memoria marcándola como reservada. La semilla del
-   nonce del enlace (`/chosen/rng-seed`) también viene del firmware: sin
-   ella la cell `enlace` se niega a arrancar, y si el firmware la repite
-   entre arranques el nonce de esta punta se puede repetir (la otra punta
-   igual aporta el suyo). *Mitigación futura*: `RNDR` donde exista y un
-   generador del kernel con más fuentes.
+   servicio) o esconder memoria marcándola como reservada. La semilla
+   `/chosen/rng-seed` también viene del firmware y el kernel la cuenta como
+   entropía (ver el punto 17): si el firmware la repitiera entre
+   arranques y no hubiera otra fuente, los números se repetirían.
 
 12. **Almacenamiento: el disco y el almacén son de confianza.** Los hashes
    detectan daños y escrituras a medias, pero no a alguien que reescribe el
@@ -282,6 +281,22 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    de cada syscall (en QEMU el reloj incluye pausas del host, así que
    `bench: debug_log_max_us` es solo un dato). No rompe el aislamiento de
    memoria ni de capacidades.
+
+17. **Números al azar: se confía en las fuentes de hardware.** La syscall
+    `random` sale de un HMAC_DRBG con SHA-256 (`kcore::drbg`, probado contra
+    los 480 vectores del NIST) que el kernel instancia con entropía de
+    `rdseed`/`rdrand`, `RNDR`, la semilla del firmware o el generador RNG200
+    de la Raspberry Pi. El kernel cree lo que esas fuentes dicen: un generador de CPU con una
+    puerta trasera, o un firmware que repite la semilla, haría los números
+    predecibles. El contador de la CPU se mezcla pero no suma. Lo que sí se
+    garantiza: sin 256 bits acreditados no hay números (`Unsupported`, nunca
+    uno débil; Kani `unseeded_gives_nothing`, `entropy_any`; el arranque con
+    `sin-azar` lo comprueba en QEMU), cada byte de fuente acredita como mucho
+    8 bits, y el generador se resiembra cada 2^20 pedidos. Lo que falta: el
+    estado del generador vive en la memoria del kernel (quien lee el kernel
+    predice los números, igual que con cualquier otro secreto suyo) y no se
+    mezcla entropía nueva entre resiembras (tiempos de interrupciones, por
+    ejemplo).
 
 ## Supuestos de confianza
 

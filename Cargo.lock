@@ -311,6 +311,7 @@ name = "nsos-kcore"
 version = "0.1.0"
 dependencies = [
  "nsos-abi",
+ "nsos-link",
 ]
 
 [[package]]

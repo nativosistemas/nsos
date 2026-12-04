@@ -647,3 +647,26 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
 * Cell `red` (pila de `crates/tcpip`, smoltcp sin heap): conexiones
   salientes, manda a sus clientes sin esperar y sin perder. Comando `tcp` en
   la consola. Ver [red.md](red.md).
+
+## Números al azar (hecho)
+
+* Tercer paso hacia SSH (las claves de sesión necesitan números que nadie
+  pueda adivinar). Syscall nueva `random` (número 4): hasta 256 bytes por
+  llamada; `nsos_rt::random_bytes` y `random_u64` la usan en las dos
+  arquitecturas (antes `random_u64` era `rdrand` en x86_64 y nada en ARM64).
+* Generador: HMAC_DRBG con SHA-256 (NIST SP 800-90A) en `kcore::drbg`,
+  probado contra los 480 vectores del NIST. Kani demuestra que sin
+  instanciar no entrega nada ni toca la salida (`unseeded_gives_nothing`),
+  que después de 2^20 pedidos exige resembrar (`generate_limits`) y que la
+  cuenta de entropía nunca acredita más de 8 bits por byte (`entropy_any`).
+  Cinco mutaciones (sacar cada control) las hacen fallar.
+* Fuentes: `rdseed` y `rdrand` en x86_64; en ARM64, `RNDR` si la CPU lo
+  tiene, la semilla del firmware y el RNG200 de la Raspberry Pi 4 (sin
+  probar en la placa). Sin 256 bits, `random` devuelve `Unsupported`; el
+  arranque con `sin-azar` lo comprueba en `make smoke` y `make smoke-arm`.
+* El nonce del enlace entre máquinas sale ahora de `random`: el kernel ya
+  no le pasa una semilla en la configuración (`arch::nonce_seed` se fue).
+* De paso: con SHA-256 simbólico Kani no termina (una mutación corrió 11
+  minutos con 4,5 GB). Para Kani, el HMAC es uno de juguete
+  (`cfg(kani)`): lo que demuestra son las reglas del generador, y el HMAC
+  de verdad lo prueban los vectores.

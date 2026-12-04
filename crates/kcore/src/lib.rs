@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod acpi;
 pub mod asid;
 pub mod cspace;
+pub mod drbg;
 pub mod elf;
 pub mod fdt;
 pub mod frame_bitmap;

@@ -484,41 +484,29 @@ pub fn clock_ns() -> u64 {
     syscall4(Syscall::ClockMonotonic, 0, 0, 0, 0).max(0) as u64
 }
 
-/// 64 bits aleatorios del generador de la CPU (`rdrand`), o `None` si la CPU
-/// no lo tiene o no entregó un valor tras varios intentos.
-#[cfg(target_arch = "x86_64")]
-pub fn random_u64() -> Option<u64> {
-    let (_, _, ecx, _) = {
-        let r = core::arch::x86_64::__cpuid(1);
-        (r.eax, r.ebx, r.ecx, r.edx)
-    };
-    if ecx & (1 << 30) == 0 {
-        return None;
+/// Llena `buf` con bytes al azar del generador del kernel (syscall
+/// `random`, de a `MAX_RANDOM` bytes). `Unsupported` si el kernel no juntó
+/// entropía suficiente: mejor un error que un número débil.
+pub fn random_bytes(buf: &mut [u8]) -> Result<(), Error> {
+    for chunk in buf.chunks_mut(abi::syscall::MAX_RANDOM) {
+        let r = syscall4(
+            Syscall::Random,
+            chunk.as_mut_ptr() as u64,
+            chunk.len() as u64,
+            0,
+            0,
+        );
+        decode_ret(r)?;
     }
-    for _ in 0..16 {
-        let mut v = 0u64;
-        // SAFETY: CPUID.1:ECX[30] dice que la CPU tiene `rdrand`; la
-        // instrucción solo escribe `v` y no toca memoria compartida.
-        if unsafe { rdrand64(&mut v) } == 1 {
-            return Some(v);
-        }
-    }
-    None
+    Ok(())
 }
 
-/// 64 bits aleatorios de la CPU. En ARM64 una cell no puede consultar si la
-/// CPU tiene `RNDR` (leer `ID_AA64ISAR0_EL1` desde EL0 es una excepción),
-/// así que por ahora no hay.
-#[cfg(not(target_arch = "x86_64"))]
+/// 64 bits al azar del generador del kernel, o `None` si no hay
+/// ([`random_bytes`]).
 pub fn random_u64() -> Option<u64> {
-    None
-}
-
-/// Solo se puede llamar (con `unsafe`) si la CPU tiene `rdrand`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "rdrand")]
-fn rdrand64(v: &mut u64) -> i32 {
-    core::arch::x86_64::_rdrand64_step(v)
+    let mut b = [0u8; 8];
+    random_bytes(&mut b).ok()?;
+    Some(u64::from_le_bytes(b))
 }
 
 /// Barrera de memoria completa (ordena accesos a memoria compartida con un

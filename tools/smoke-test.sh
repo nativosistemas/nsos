@@ -72,6 +72,8 @@ if [[ "$ARCH" == "aarch64" ]]; then
 fi
 
 VIRTCON_PATTERN="hola desde una cell" run_case boot "test-exit" 33 "ktest: .* 0 fallos" "$@"
+# Sin fuentes de entropía: el generador no da nada (ni a las cells).
+run_case sin-azar "test-exit sin-azar" 33 "ktest: .* 0 fallos" "$@"
 run_case wx-fault "test-wx-fault" 35 "escritura sin permiso" "$@"
 run_case "$SMAP" "test-smap-fault" 35 "lectura sin permiso" "$@"
 # IOMMU, con remapeo de interrupciones en x86_64: `edu` no alcanza por DMA

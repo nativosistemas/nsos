@@ -45,10 +45,40 @@ pub mod irq {
     pub use super::ioapic::{mask, route, unmask, valid};
 }
 
-/// Semilla para el nonce del enlace: en x86_64 la cell usa `rdrand`, así
-/// que no hace falta.
-pub fn nonce_seed() -> [u8; 16] {
-    [0; 16]
+/// Entropía de la CPU para el generador del kernel (`random`): `rdseed`
+/// (entropía directa de la fuente) y, si no alcanza, `rdrand` (la salida del
+/// DRBG de la CPU, resembrado por la misma fuente). Cada valor de 64 bits que
+/// la CPU entrega acredita 64 bits: se confía en el generador de la CPU
+/// (ver docs/amenazas.md). `name` recibe el nombre de cada fuente usada.
+pub fn entropy(e: &mut nsos_kcore::drbg::Entropy, name: &mut dyn FnMut(&'static str)) {
+    let (_, ebx7, _, _) = cpu::cpuid(7, 0);
+    let (_, _, ecx1, _) = cpu::cpuid(1, 0);
+    type Read = fn() -> Option<u64>;
+    let sources: [(&str, bool, Read); 2] = [
+        ("rdseed", ebx7 & (1 << 18) != 0, || {
+            // SAFETY: CPUID.7.0:EBX[18] dice que la CPU tiene `rdseed`.
+            unsafe { cpu::rdseed() }
+        }),
+        ("rdrand", ecx1 & (1 << 30) != 0, || {
+            // SAFETY: CPUID.1:ECX[30] dice que la CPU tiene `rdrand`.
+            unsafe { cpu::rdrand() }
+        }),
+    ];
+    for (n, present, read) in sources {
+        if !present || e.ready() {
+            continue;
+        }
+        let mut got = false;
+        for _ in 0..8 {
+            if let Some(v) = read() {
+                e.add(&v.to_le_bytes(), 64);
+                got = true;
+            }
+        }
+        if got {
+            name(n);
+        }
+    }
 }
 
 /// En x86_64 no hay device tree: los dispositivos están en direcciones

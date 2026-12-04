@@ -42,6 +42,57 @@ fn s4(n: Syscall, a: u64, b: u64, c: u64, d: u64) -> Result<u64, Error> {
     decode_ret(raw_syscall(n as u64, a, b, c, d))
 }
 
+/// La syscall `random`: dos pedidos dan bytes distintos (o, si el kernel
+/// no tiene entropía, `Unsupported` y nada escrito); no escribe en el
+/// kernel ni acepta pedidos de más de `MAX_RANDOM` bytes.
+fn random_checks() -> bool {
+    use nsos_rt::abi::syscall::MAX_RANDOM;
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    let ra = s4(Syscall::Random, a.as_mut_ptr() as u64, 32, 0, 0);
+    let rb = s4(Syscall::Random, b.as_mut_ptr() as u64, 32, 0, 0);
+    let mut ok = match (ra, rb) {
+        (Ok(32), Ok(32)) => {
+            let good = a != b && a != [0; 32];
+            println!(
+                "intruso: random da números distintos             -> {}",
+                if good { "sí" } else { "¡NO!" }
+            );
+            good
+        }
+        (Err(Error::Unsupported), Err(Error::Unsupported)) => {
+            let good = a == [0; 32];
+            println!("intruso: random sin entropía en el kernel        -> Unsupported");
+            good
+        }
+        r => {
+            println!("intruso: random -> {:?} ¡INESPERADO!", r);
+            false
+        }
+    };
+    let refused = if ra.is_ok() {
+        Error::InvalidArgs
+    } else {
+        Error::Unsupported
+    };
+    ok &= expect(
+        "random escribiendo en el kernel",
+        s4(Syscall::Random, KERNEL_ADDR, 32, 0, 0),
+        refused,
+    );
+    ok &= expect(
+        "random de más de MAX_RANDOM bytes",
+        s4(
+            Syscall::Random,
+            a.as_mut_ptr() as u64,
+            MAX_RANDOM as u64 + 1,
+            0,
+            0,
+        ),
+        Error::InvalidArgs,
+    );
+    ok
+}
+
 /// Abusos con objetos propios: memoria, canales, puertos y cells.
 fn abuse_objects() -> bool {
     use Syscall::*;
@@ -368,6 +419,7 @@ fn main() -> i32 {
         s(Syscall::ChannelCreate, 0x40_0000, 0, 0),
         Error::InvalidArgs,
     );
+    ok &= random_checks();
     ok &= expect(
         "syscall inexistente",
         decode_ret(raw_syscall(9999, 0, 0, 0, 0)),

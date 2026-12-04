@@ -9,8 +9,7 @@
 //! 1. Canal con `virtnet` (el driver de red): `SEND`/`RECV` de paquetes.
 //! 2. `Memory` de solo lectura con la configuración que puso el kernel: la
 //!    clave compartida (32 bytes), el rol de esta máquina (byte 32: 0 =
-//!    origen, 1 = destino) y una semilla para el nonce (bytes 33..49), que
-//!    se usa solo si la CPU no da números aleatorios a la cell (ARM64).
+//!    origen, 1 = destino). El nonce sale de la syscall `random`.
 //! 3. Canal de control con el supervisor de esta máquina.
 //!
 //! Al arrancar, negocia una sesión con la otra punta (`HELLO` con un nonce
@@ -43,7 +42,7 @@ use nsos_rt::abi::msg::MAX_DATA;
 use nsos_rt::abi::{Error, Rights};
 use nsos_rt::contract::protocols::{counter, net, restore};
 use nsos_rt::contract::{Bytes, Chan, Mem, Msg, RecvError, RW};
-use nsos_rt::{bootstrap, clock_ns, mem_create, mem_map, println, random_u64, yield_now, Sys};
+use nsos_rt::{bootstrap, clock_ns, mem_create, mem_map, println, random_bytes, yield_now, Sys};
 
 /// El flujo con `virtnet`.
 type Net = Chan<Sys, net::client::Open>;
@@ -524,19 +523,9 @@ fn run() -> Result<(), Error> {
         1 => Role::Dest,
         _ => return Err(Error::InvalidArgs),
     };
-    // Nonce: de la CPU (`rdrand`) o, si la cell no tiene cómo pedirlo (ARM64),
-    // la semilla que dejó el kernel en la configuración (bytes 33..49).
+    // Nonce: del generador del kernel. Sin entropía, no hay enlace.
     let mut nonce = [0u8; NONCE_LEN];
-    for (i, half) in nonce.chunks_mut(8).enumerate() {
-        let r = match random_u64() {
-            Some(r) => r.to_le_bytes(),
-            None => core::array::from_fn(|j| config.read_u8(33 + 8 * i + j)),
-        };
-        half.copy_from_slice(&r);
-    }
-    if nonce == [0; NONCE_LEN] {
-        return Err(Error::Unsupported);
-    }
+    random_bytes(&mut nonce)?;
     let mut link = Link {
         net: Some(net),
         role,

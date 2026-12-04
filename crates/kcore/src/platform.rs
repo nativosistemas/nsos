@@ -247,6 +247,9 @@ pub struct Platform {
     pub intx: Option<crate::irq::IntxMap>,
     /// SMMU que traduce el DMA del controlador PCI, si hay.
     pub smmu: Option<Smmu>,
+    /// Generador de números al azar por hardware (el RNG200 de la
+    /// Raspberry Pi 4, `brcm,bcm2711-rng200`).
+    pub rng: Option<Region>,
     /// Semilla aleatoria del firmware (`/chosen/rng-seed`), hasta 64 bytes.
     pub rng_seed: [u8; 64],
     /// Cuántos bytes de `rng_seed` vinieron del firmware.
@@ -268,6 +271,7 @@ impl Platform {
             pci: None,
             intx: None,
             smmu: None,
+            rng: None,
             rng_seed: [0; 64],
             rng_seed_len: 0,
         };
@@ -315,6 +319,11 @@ impl Platform {
                 });
             }
         }
+        p.rng = fdt
+            .nodes()
+            .find(|n| n.is_compatible("brcm,bcm2711-rng200") && enabled(n))
+            .and_then(|n| n.reg(0))
+            .map(region);
         if let Some(seed) = chosen.and_then(|c| c.prop(b"rng-seed")) {
             let n = seed.len().min(p.rng_seed.len());
             p.rng_seed[..n].copy_from_slice(&seed[..n]);
@@ -430,6 +439,7 @@ mod tests {
         assert_eq!(intx.lookup(0, 1, 0, 1), Some(32 + 4));
         assert_eq!(intx.lookup(0, 3, 0, 2), Some(35)); // 32 + 3 + (3 + 2 - 1) % 4
         assert_eq!(p.rng_seed_len, 32);
+        assert_eq!(p.rng, None);
         // Ninguna región se solapa con la RAM de QEMU (256 MiB en 1 GiB).
         let ram = [Region {
             base: 0x4000_0000,
@@ -444,7 +454,7 @@ mod tests {
     /// (`serial0:115200n8`) y un alias a un PL011 que no es el primero del
     /// árbol; si no, el primero habilitado (no uno con `status = "disabled"`).
     #[test]
-    fn pi4_console() {
+    fn pi4_console_and_rng() {
         use crate::fdt::tests::Builder;
         let tree = |serial0: &[u8], stdout: &[u8]| {
             Builder::new()
@@ -479,6 +489,10 @@ mod tests {
                 .cells("reg", &[0x7e20_1000, 0x200])
                 .prop("status", b"okay\0")
                 .end()
+                .begin("rng@7e104000")
+                .prop("compatible", b"brcm,bcm2711-rng200\0")
+                .cells("reg", &[0x7e10_4000, 0x28])
+                .end()
                 .end()
                 .end()
                 .build()
@@ -491,6 +505,14 @@ mod tests {
         // Con `miniuart-bt` (pftf): `serial0` es el PL011.
         let b = tree(b"/soc/serial@7e201000\0", b"serial0:115200n8\0");
         assert_eq!(uart(&b), uart0);
+        // El generador por hardware, traducido por los `ranges` del bus.
+        assert_eq!(
+            Platform::from_fdt(&Fdt::new(&b).unwrap()).rng,
+            Some(Region {
+                base: 0xfe10_4000,
+                len: 0x28
+            })
+        );
         // Si `serial0` no es un PL011 (sin el overlay, es el mini-UART): el
         // primer PL011 habilitado, no el deshabilitado.
         let b = tree(b"/soc/serial@7e215040\0", b"serial0:115200n8\0");

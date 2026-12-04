@@ -109,6 +109,38 @@ pub unsafe fn wrmsr(msr: u32, v: u64) {
     };
 }
 
+/// 64 bits de `rdseed`, o `None` si la CPU no entregó en varios intentos
+/// (`rdseed` puede fallar un rato si se le pide mucho).
+///
+/// # Safety
+/// Solo si la CPU tiene `rdseed` (CPUID.7.0:EBX[18]); si no, #UD.
+#[target_feature(enable = "rdseed")]
+pub unsafe fn rdseed() -> Option<u64> {
+    for _ in 0..1000 {
+        let mut v = 0u64;
+        if core::arch::x86_64::_rdseed64_step(&mut v) == 1 {
+            return Some(v);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// 64 bits de `rdrand`, o `None` si la CPU no entregó en varios intentos.
+///
+/// # Safety
+/// Solo si la CPU tiene `rdrand` (CPUID.1:ECX[30]); si no, #UD.
+#[target_feature(enable = "rdrand")]
+pub unsafe fn rdrand() -> Option<u64> {
+    for _ in 0..16 {
+        let mut v = 0u64;
+        if core::arch::x86_64::_rdrand64_step(&mut v) == 1 {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// Contador de ciclos.
 pub fn rdtsc() -> u64 {
     let (lo, hi): (u32, u32);

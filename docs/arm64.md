@@ -100,10 +100,13 @@ detrás de puentes) y le asigna a cada BAR de E/S un rango del
 accesos de una cell (`ioport_read`/`ioport_write`) pasan por
 `pio_offset`, que exige que caigan enteros en su rango y en la ventana.
 
-Una cell en EL0 no puede saber si la CPU tiene `RNDR` (y la Cortex-A76 no lo
-tiene), así que el nonce del enlace entre máquinas sale de una semilla que
-le pasa el kernel: `HMAC-SHA256(rng-seed, "nsos-nonce" ‖ contador)`. Sin
-semilla del firmware, la cell `enlace` no arranca.
+Números al azar: una cell en EL0 no puede saber si la CPU tiene `RNDR`, así
+que los pide al kernel con la syscall `random` (igual que en x86_64). El
+kernel junta entropía de `RNDR` si la CPU lo tiene (la Cortex-A76 de QEMU y
+la A72 de la Pi 4 no), de la semilla del firmware (`/chosen/rng-seed`; QEMU
+deja 32 bytes) y del generador RNG200 de la Pi 4 (`brcm,bcm2711-rng200`,
+validado fuera de la RAM como cualquier región del device tree). Sin 256
+bits, `random` devuelve `Unsupported`. Ver `kernel/src/random.rs`.
 
 Pruebas de Kani (ver `verification/kani.md`): `token_any`, `new_any`,
 `read_cells_any`, `reg_entry_any` y `translate_any` para el lector;
@@ -157,4 +160,4 @@ del firmware) está en [raspberry-pi.md](raspberry-pi.md).
   el kernel lo avisa al arrancar y el DMA queda sin restricciones, como en
   una máquina x86_64 sin IOMMU.
 * **Pendiente también**: el controlador PCIe de la Pi, lector de FAT32
-  para la SD, `random_u64` en las cells (RNDR o una syscall), SMP.
+  para la SD, SMP. El RNG200 de la Pi 4 está sin probar en la placa.

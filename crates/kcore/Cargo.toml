@@ -12,3 +12,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [dependencies]
 nsos-abi = { path = "../abi" }
+nsos-link = { path = "../link" }

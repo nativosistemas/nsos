@@ -51,6 +51,7 @@ fn dispatch(s: Syscall, cell: &Arc<Cell>, a: [u64; 4]) -> SysResult<u64> {
             Ok(0)
         }
         Syscall::ClockMonotonic => Ok(crate::arch::time::now_ns()),
+        Syscall::Random => random(cell, a0, a1),
         Syscall::CapDup => {
             let mask = Rights::from_bits(a1 as u32).ok_or(Error::InvalidArgs)?;
             cell.cspace.lock().dup(h(a0), mask).map(|n| n.0 as u64)
@@ -103,6 +104,20 @@ fn dispatch(s: Syscall, cell: &Arc<Cell>, a: [u64; 4]) -> SysResult<u64> {
         Syscall::IoPortWrite => ioport(cell, h(a0), a1, a2, Some(a3)),
         _ => Err(Error::Unsupported),
     }
+}
+
+fn random(cell: &Cell, ptr: u64, len: u64) -> SysResult<u64> {
+    let len = usize::try_from(len).map_err(|_| Error::InvalidArgs)?;
+    if len > nsos_abi::syscall::MAX_RANDOM {
+        return Err(Error::InvalidArgs);
+    }
+    let mut buf = [0u8; nsos_abi::syscall::MAX_RANDOM];
+    crate::random::fill(&mut buf[..len])?;
+    let r = copy_to_user(cell, ptr, &buf[..len]);
+    buf.fill(0); // que no queden en la pila del kernel
+    r?;
+    crate::random::SERVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Ok(len as u64)
 }
 
 fn debug_log(cell: &Cell, ptr: u64, len: u64) -> SysResult<u64> {
