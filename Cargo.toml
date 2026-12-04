@@ -21,3 +21,10 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 debug = true
+
+# La cell `ssh` (sunset y su criptografía) pesa 6 MiB con la información de
+# depuración, y el módulo ocupa RAM desde el arranque: sin ella, unos
+# 400 KiB. En ARM64 los 6 MiB dejaban sin memoria a las cells de arranque.
+[profile.release.package.cell-ssh]
+debug = false
+strip = "debuginfo"
