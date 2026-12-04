@@ -1,4 +1,6 @@
 # Paquetes de las cells: cada carpeta de `cells/` (menos el runtime `rt`).
+# Flags de las cells (ver tools/cell-rustflags).
+CELL_RUSTFLAGS := $(shell cat tools/cell-rustflags)
 CELL_PKGS := -p nsos-rt $(patsubst cells/%/,-p cell-%,$(filter-out cells/rt/,$(sort $(wildcard cells/*/))))
 
 .PHONY: all iso run run-uefi run-arm run-almacen test smoke smoke-uefi smoke-arm smoke-almacen demo-almacen lint verify kani fuzz rpi4 clean
@@ -63,12 +65,12 @@ smoke-arm:
 lint:
 	cargo fmt --check
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
-	cargo clippy -p nsos-abi -p nsos-kcore -p nsos-link -p nsos-store -p nsos-contract -p nsos-tcpip --all-targets -- -D warnings
+	cargo clippy -p nsos-abi -p nsos-kcore -p nsos-link -p nsos-store -p nsos-contract -p nsos-tcpip -p nsos-ssh --all-targets -- -D warnings
 	cargo clippy -p nsos-kernel --target x86_64-unknown-none -- -D warnings
 	cargo clippy -p nsos-kernel --target aarch64-unknown-none-softfloat -- -D warnings
-	RUSTFLAGS="-C relocation-model=static" cargo clippy --target x86_64-unknown-none \
+	RUSTFLAGS='$(CELL_RUSTFLAGS)' cargo clippy --target x86_64-unknown-none \
 		--target-dir target/cells $(CELL_PKGS) -- -D warnings
-	RUSTFLAGS="-C relocation-model=static" cargo clippy --target aarch64-unknown-none-softfloat \
+	RUSTFLAGS='$(CELL_RUSTFLAGS)' cargo clippy --target aarch64-unknown-none-softfloat \
 		--target-dir target/cells $(CELL_PKGS) -- -D warnings
 	tools/audit-unsafe.sh
 
@@ -87,6 +89,7 @@ kani:
 	cargo kani -p nsos-link
 	cargo kani -p nsos-store
 	cargo kani -p nsos-contract
+	cargo kani -p nsos-ssh
 
 clean:
 	cargo clean

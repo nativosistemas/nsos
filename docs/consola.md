@@ -18,6 +18,7 @@ nsos arrancó hace 3,135 s
 | `eco <texto>` | repite el texto |
 | `tiempo` | hace cuánto arrancó nsos |
 | `tcp <ip> <puerto> <texto>` | se conecta por TCP, manda el texto y muestra lo que llega unos segundos ([red.md](red.md)); solo si hay red |
+| `ssh <usuario>@<ip> [puerto]` | se conecta por SSH a otra máquina; `~.` corta ([ssh.md](ssh.md)); solo si hay red |
 | `limpiar` | borra la pantalla |
 | `salir` | termina la consola |
 

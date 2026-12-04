@@ -56,10 +56,14 @@ KERNEL="$ROOT/target/$TARGET/$PROFILE/nsos-kernel"
 
 # 1b. Cells: siempre en release (son chicas y así el benchmark es realista).
 # Se compilan aparte, con sus propios RUSTFLAGS (sin el modelo de código del
-# kernel) y su propio directorio de salida.
+# kernel) y su propio directorio de salida. tools/cell-rustflags agrega el
+# backend de `getrandom` (la syscall `random`, en nsos-rt) y fuerza las
+# versiones sin SIMD de la criptografía de la cell `ssh`: las cells son
+# soft-float y el kernel no guarda registros SSE/NEON entre cells (ni los
+# habilita); detectarlos en tiempo de ejecución no alcanza.
 CELL_PKGS=()
 for c in "${CELLS[@]}"; do CELL_PKGS+=(-p "cell-$c"); done
-RUSTFLAGS="-C relocation-model=static" cargo build --release \
+RUSTFLAGS="$(cat "$ROOT/tools/cell-rustflags")" cargo build --release \
     --target "$TARGET" --target-dir "$ROOT/target/cells" "${CELL_PKGS[@]}"
 CELL_DIR="$ROOT/target/cells/$TARGET/release"
 

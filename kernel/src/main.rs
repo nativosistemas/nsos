@@ -301,8 +301,15 @@ pub fn boot_console() -> Result<(), &'static str> {
         rights: cell::ENDPOINT_RIGHTS,
     };
     let mut caps = alloc::vec![cap(user)];
-    // Con red, la consola recibe el canal de pedidos de `red` (slot 2).
-    caps.extend(boot_network()?.map(cap));
+    // Con red, la consola recibe el canal de pedidos de `red` (slot 2) y,
+    // si está el módulo, la imagen de la cell `ssh` (slot 3). Sin red no
+    // hay slot 3: el comando `ssh` dice que no hay red antes de usarlo.
+    if let Some(net) = boot_network()? {
+        caps.push(cap(net));
+        if module("ssh").is_some() {
+            caps.push(image("ssh")?);
+        }
+    }
     cell::spawn("consola", img, caps).map_err(|e| {
         kprintln!("cell::spawn: {:?}", e);
         "la consola no arrancó"
