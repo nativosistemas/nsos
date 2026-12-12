@@ -402,7 +402,11 @@ pub fn boot_demo_cells() -> Result<(), &'static str> {
     let desmapeo = module("desmapeo").ok_or("falta el módulo desmapeo")?;
     cell::spawn("desmapeo", desmapeo, alloc::vec![]).map_err(report)?;
     let sellada = module("sellada").ok_or("falta el módulo sellada")?;
-    cell::spawn("sellada", sellada, alloc::vec![]).map_err(report)?;
+    // `sellada` usa una sola página de memoria y `reloj` ninguna: con la
+    // cuota chica, la demo sigue entrando en la memoria del kernel de la
+    // máquina de 256 MiB arrancada por UEFI (16 MiB para las cells; con
+    // `reloj` y `sellada` en la cuota de arranque, `hola` no arrancaba).
+    cell::spawn_with_quota("sellada", sellada, alloc::vec![], SMALL_QUOTA).map_err(report)?;
     let reloj = module("reloj").ok_or("falta el módulo reloj")?;
     cell::spawn_with_quota("reloj", reloj, alloc::vec![cell::clock_cap()], SMALL_QUOTA)
         .map_err(report)?;
