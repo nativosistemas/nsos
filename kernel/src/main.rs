@@ -321,9 +321,11 @@ pub fn boot_console() -> Result<(), &'static str> {
 /// Placa de red virtio.
 pub const VIRTIO_NET: (u16, u16) = (0x1AF4, 0x1000);
 
-/// Configuración IPv4 de `red`: la de la red de usuario de QEMU
-/// (10.0.2.15/24, puerta de enlace 10.0.2.2). Fija: todavía sin DHCP.
-const NET_CONFIG: [u8; 9] = [10, 0, 2, 15, 24, 10, 0, 2, 2];
+/// Configuración IPv4 de `red`: dirección (4 bytes), prefijo (1), puerta
+/// de enlace (4) y servidor DNS (4). Con la dirección en `0.0.0.0`, `red`
+/// pide todo por DHCP (en la red de usuario de QEMU: 10.0.2.15/24, puerta de
+/// enlace 10.0.2.2, DNS 10.0.2.3). Ver `docs/red.md`.
+const NET_CONFIG: [u8; 13] = [0; 13];
 
 /// Si hay una placa virtio-net, arranca su driver (`virtnet`, tramas
 /// crudas: flujo `eth`) y la cell `red` (TCP/IP), y devuelve el extremo del
