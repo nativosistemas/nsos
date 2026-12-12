@@ -189,8 +189,9 @@ theorem first_ok {ts : List Nat} {left : Nat → Nat} {ready : Nat → Bool}
     have := List.find?_eq_none.1 hf y hy
     exact absurd hp this
   | some x =>
-    have hp' : (ready x && decide (0 < left x)) = true := List.find?_some hf
-    have hm : x ∈ ts := List.mem_of_find?_eq_some hf
+    have hf' : ts.find? (fun y => ready y && decide (0 < left y)) = some x := hf
+    have hp' := List.find?_some hf'
+    have hm : x ∈ ts := List.mem_of_find?_eq_some hf'
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hp'
     exact ⟨x, rfl, hm, hp'.1, hp'.2⟩
 
@@ -213,12 +214,12 @@ theorem tick_pick (ts : List Nat) (left : Nat → Nat) (ready : Nat → Bool)
         · refine ⟨h, ?_, hc⟩
           show (if h ∈ ts ∧ ready h = true ∧ 0 < left h then some h else first ts left ready)
             = some h
-          rw [if_pos hc]
+          exact ite_cond_eq_true _ _ (eq_true hc)
         · obtain ⟨x, hf, hx⟩ := first_ok hs
           refine ⟨x, ?_, hx⟩
           show (if h ∈ ts ∧ ready h = true ∧ 0 < left h then some h else first ts left ready)
             = some x
-          rw [if_neg hc]
+          rw [ite_cond_eq_false _ _ (eq_false hc)]
           exact hf
     obtain ⟨x, he, hx, hr, hl⟩ := hp
     rw [he, tick_some_of hx hr hl]
@@ -230,6 +231,6 @@ theorem pick_hint {ts : List Nat} {left : Nat → Nat} {ready : Nat → Bool} {h
     (hx : h ∈ ts) (hr : ready h = true) (hl : 0 < left h) :
     pick ts left ready (some h) = some h := by
   show (if h ∈ ts ∧ ready h = true ∧ 0 < left h then some h else first ts left ready) = some h
-  rw [if_pos ⟨hx, hr, hl⟩]
+  exact ite_cond_eq_true _ _ (eq_true ⟨hx, hr, hl⟩)
 
 end Nsos.CpuModel
