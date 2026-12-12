@@ -7,4 +7,4 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
-smoltcp = { version = "=0.14.0", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp"] }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4", "socket-dns"] }

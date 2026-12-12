@@ -9,8 +9,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         xorriso mtools dosfstools \
     && rm -rf /var/lib/apt/lists/*
 
+# ubuntu:24.04 trae el usuario `ubuntu` con UID 1000; si no se borra, `dev`
+# queda con 1001 y no puede escribir en el repo montado (que suele ser del
+# UID 1000 del anfitrión): `lake build` falla con "permission denied" en
+# .lake/. Por eso `dev` toma el UID/GID del anfitrión.
 ARG USERNAME=dev
-RUN useradd -m -s /bin/bash "$USERNAME"
+ARG USER_UID=1000
+ARG USER_GID=$USER_UID
+RUN userdel -r ubuntu 2>/dev/null || true \
+    && groupadd -g "$USER_GID" "$USERNAME" \
+    && useradd -m -s /bin/bash -u "$USER_UID" -g "$USER_GID" "$USERNAME"
 USER $USERNAME
 ENV PATH=/home/$USERNAME/.cargo/bin:/home/$USERNAME/.elan/bin:$PATH
 

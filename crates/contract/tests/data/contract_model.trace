@@ -36,8 +36,8 @@ C 0 0,ab,2,0 0,ba,1,0 => none
 F 0 0,ab,2,0 0,ba,1,0 => true
 C 0 0,ab,1,0 0,ba,2,0 0,ba,3,0 => none
 F 0 0,ab,1,0 0,ba,2,0 0,ba,3,0 => true
-C 0 0,ab,1,1 1,ba,2,0 1,ba,3,0 => some 1
-F 0 0,ab,1,1 1,ba,2,0 1,ba,3,0 => false
+C 0 0,ab,1,1 0,ab,4,2 1,ba,2,0 1,ba,3,0 2,ba,5,0 2,ba,6,0 => some 1
+F 0 0,ab,1,1 0,ab,4,2 1,ba,2,0 1,ba,3,0 2,ba,5,0 2,ba,6,0 => false
 C 0 0,ab,1,0 0,ba,2,0 => none
 F 0 0,ab,1,0 0,ba,2,0 => true
 C 0 1,ab,0,2 => some 1
@@ -853,5 +853,5 @@ P block 0 0,ab,1,1 0,ab,2,2 0,ab,3,2 0,ab,5,2 1,ba,1,0 2,ba,4,0
 P net 0 0,ab,1,0 0,ba,2,0
 P terminal 0 0,ab,2,0 0,ba,1,0
 P eth 0 0,ab,1,0 0,ba,2,0 0,ba,3,0
-P tcp 0 0,ab,1,1 1,ba,2,0 1,ba,3,0
+P tcp 0 0,ab,1,1 0,ab,4,2 1,ba,2,0 1,ba,3,0 2,ba,5,0 2,ba,6,0
 P tcp_data 0 0,ab,1,0 0,ba,2,0

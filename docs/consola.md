@@ -17,8 +17,9 @@ nsos arrancó hace 3,135 s
 | `ayuda` | lista los comandos |
 | `eco <texto>` | repite el texto |
 | `tiempo` | hace cuánto arrancó nsos |
-| `tcp <ip> <puerto> <texto>` | se conecta por TCP, manda el texto y muestra lo que llega unos segundos ([red.md](red.md)); solo si hay red |
-| `ssh <usuario>@<ip> [puerto]` | se conecta por SSH a otra máquina; `~.` corta ([ssh.md](ssh.md)); solo si hay red |
+| `dns <nombre> [servidor]` | la dirección IPv4 de un nombre, por DNS; el servidor es el de la configuración (DHCP) si no se dice ([red.md](red.md)); solo si hay red |
+| `tcp <máquina> <puerto> <texto>` | se conecta por TCP, manda el texto y muestra lo que llega unos segundos ([red.md](red.md)); la máquina va en números o por nombre; solo si hay red |
+| `ssh <usuario>@<máquina> [puerto]` | se conecta por SSH a otra máquina (en números o por nombre); `~.` corta ([ssh.md](ssh.md)); solo si hay red |
 | `limpiar` | borra la pantalla |
 | `salir` | termina la consola |
 

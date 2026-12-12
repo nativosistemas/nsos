@@ -474,9 +474,9 @@ contract! {
 }
 
 contract! {
-    /// Un cliente ↔ la cell `red`: pedir conexiones TCP, de a una
-    /// (`Contract.tcp`). Cada conexión es un canal `tcp_data` aparte, que
-    /// llega en `Connected`.
+    /// Un cliente ↔ la cell `red`: pedir conexiones TCP y resolver nombres
+    /// por DNS, de a un pedido (`Contract.tcp`). Cada conexión es un canal
+    /// `tcp_data` aparte, que llega en `Connected`.
     pub contract tcp {
         messages {
             /// Conectarse a `addr:port` (IPv4).
@@ -496,10 +496,33 @@ contract! {
                 /// Por qué (`Error` del ABI).
                 code: u32,
             },
+            /// La dirección IPv4 de un nombre (`nsos.ar`), por DNS.
+            Resolve(4) {
+                /// Servidor DNS al que preguntar; `0.0.0.0` es el de la
+                /// configuración (el que dio DHCP).
+                server: [u8; 4],
+                /// El nombre, en ASCII: letras, dígitos, `-` y `.` (va al
+                /// final: `Bytes` toma el resto del mensaje).
+                name: Bytes<200>,
+            },
+            /// La dirección del nombre.
+            Resolved(5) {
+                /// Dirección IPv4.
+                addr: [u8; 4],
+            },
+            /// No se pudo resolver.
+            Unresolved(6) {
+                /// Por qué: `0` si el servidor no lo conoce o no contestó, o
+                /// un `Error` del ABI (`InvalidArgs`: nombre inválido;
+                /// `Unsupported`: no hay servidor DNS; `TimedOut`: no hay
+                /// dirección todavía).
+                code: u32,
+            },
         }
         start Ready;
-        client Ready { Connect => Connecting }
+        client Ready { Connect => Connecting, Resolve => Resolving }
         server Connecting { Connected => Ready, Refused => Ready }
+        server Resolving { Resolved => Ready, Unresolved => Ready }
     }
 }
 

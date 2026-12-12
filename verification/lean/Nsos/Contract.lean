@@ -701,13 +701,33 @@ def eth : Contract := ⟨0, [⟨0, .ab, 1, 0⟩, ⟨0, .ba, 2, 0⟩, ⟨0, .ba, 
 
 theorem eth_is_stream : streamB eth = true ∧ check eth = none := by decide
 
-/-- `tcp` (un cliente ↔ `red`): pedir conexiones. Estados: `Ready` 0,
-`Connecting` 1. `Connect` 1 (dirección y puerto) lleva a `Connecting`;
-`red` contesta `Connected` 2 (con el extremo del cliente de un canal
-`tcp_data`) o `Refused` 3, y se vuelve a `Ready`: un pedido por vez, cota 1. -/
-def tcp : Contract := ⟨0, [⟨0, .ab, 1, 1⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩]⟩
+/-- `tcp` (un cliente ↔ `red`): pedir conexiones y resolver nombres.
+Estados: `Ready` 0, `Connecting` 1, `Resolving` 2. `Connect` 1 (dirección
+y puerto) lleva a `Connecting`; `red` contesta `Connected` 2 (con el
+extremo del cliente de un canal `tcp_data`) o `Refused` 3, y se vuelve a
+`Ready`. `Resolve` 4 (un nombre, por DNS) lleva a `Resolving`; `red`
+contesta `Resolved` 5 (la dirección) o `Unresolved` 6, y se vuelve a
+`Ready`: un pedido por vez, de la clase que sea, cota 1. -/
+def tcp : Contract :=
+  ⟨0, [⟨0, .ab, 1, 1⟩, ⟨0, .ab, 4, 2⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩,
+       ⟨2, .ba, 5, 0⟩, ⟨2, .ba, 6, 0⟩]⟩
 
 theorem tcp_check : check tcp = some 1 := by decide
+
+/-- Mutación: si `Resolve` no esperara la respuesta (volviera a `Ready`),
+un cliente podría mandar pedidos sin cota y llenar la cola de `red`. -/
+def tcpResolveNoWait : Contract :=
+  ⟨0, [⟨0, .ab, 1, 1⟩, ⟨0, .ab, 4, 0⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩]⟩
+
+theorem tcpResolveNoWait_unbounded : check tcpResolveNoWait = none := by decide
+
+/-- Mutación: si `Resolved` pudiera llevar a dos estados, las puntas
+quedarían desfasadas (no sería determinista). -/
+def tcpResolveNondet : Contract :=
+  ⟨0, [⟨0, .ab, 1, 1⟩, ⟨0, .ab, 4, 2⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩,
+       ⟨2, .ba, 5, 0⟩, ⟨2, .ba, 5, 1⟩]⟩
+
+theorem tcpResolveNondet_breaks : check tcpResolveNondet = none := by decide
 
 /-- `tcp_data` (el cliente ↔ `red`, una conexión): un flujo. `Send` 1 (bytes
 para mandar), `Recv` 2 (bytes que llegaron). `red` manda sin esperar: si

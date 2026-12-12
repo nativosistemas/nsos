@@ -15,8 +15,9 @@ ssh: cortado con ~.
 nsos>
 ```
 
-`ssh usuario@ip [puerto]`; el puerto es 22 si no se dice. Hace falta red
-([red.md](red.md)), y todavía no hay DNS: la dirección va en números.
+`ssh usuario@máquina [puerto]`; el puerto es 22 si no se dice. La máquina
+va en números o por nombre (`ssh pablo@servidor.lan`), que se resuelve por
+DNS. Hace falta red ([red.md](red.md)).
 
 ## Las piezas
 
@@ -70,8 +71,9 @@ usan `build-image.sh` y `make lint`.
 
 ## Límites
 
-* Sin `known_hosts`: hay que comparar la huella a mano cada vez.
-* Sin DNS: la dirección va en números.
+* Sin `known_hosts`: hay que comparar la huella a mano cada vez. Con DNS
+  importa más: el DNS no está autenticado, así que un nombre puede llevar a
+  otra máquina, y la huella es lo que lo descubre.
 * Solo contraseña; la terminal es de 80×24 y no se entera si cambia.
 * Las teclas que la cell no llega a tomar se pierden (la consola no espera,
   como el kernel con ella).
