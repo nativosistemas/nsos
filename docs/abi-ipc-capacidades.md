@@ -182,7 +182,10 @@ entra desde una cell:
   no se mandó nada; si falla la espera (`TimedOut`, `PeerClosed`), el pedido
   **ya** se mandó. La respuesta es el próximo mensaje que llegue a `h`:
   emparejar pedidos y respuestas es cosa del protocolo. No agrega pasos al
-  modelo (`Sys.call_inv`). Todavía sin *handoff* directo al servidor.
+  modelo (`Sys.call_inv`). *Handoff*: cuando el que llama se bloquea
+  esperando la respuesta, el kernel le pasa la CPU al hilo que despertó el
+  pedido (el servidor), sin esperar su turno en la cola, siempre que tenga
+  derecho a la CPU (reserva, ver `Cpu.lean`, `tick_pick`).
 * Orden FIFO por canal. Sin garantías de orden entre canales distintos.
 * **Varios hilos pueden esperar en el mismo extremo.** Un `send` despierta a
   todos los que esperaban recibir; un `recv` despierta a todos los que

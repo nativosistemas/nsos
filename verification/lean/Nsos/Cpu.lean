@@ -42,12 +42,26 @@ CPU ociosa.
 * Los hilos del kernel no se modelan: el kernel se guarda una parte del
   período para ellos.
 
+## *Handoff*
+
+`channel_call` le pasa la CPU directo al servidor que despertó (el
+*handoff*), sin esperar su turno en la cola. Eso no puede saltarse la regla
+de las reservas: `pick` es la elección del kernel
+(`nsos_kcore::sched::pick`). Si el destino del handoff quiere correr y tiene
+reserva, la CPU es suya; si no, la primera cell lista con reserva, como sin
+handoff. `tick_pick` demuestra que esa elección siempre es un paso válido de
+`tick`, así que `reserved` vale con handoff. `pick_hint`: con reserva, el
+destino del handoff corre de verdad.
+
 ## Mutaciones que rompen la demostración
 
 Cada una hace fallar `tick_sum`, en que se apoya `reserved`: que el
 scheduler pueda elegir a una cell sin reserva aunque haya otra con reserva
 lista, no descontarle la unidad a quien corrió con reserva, y dejar la CPU
 sin dar a nadie con reserva aunque haya alguno listo.
+
+Darle la CPU al destino del handoff aunque no tenga reserva (sacar
+`0 < left h` de la condición de `pick`) hace fallar `tick_pick`.
 -/
 
 namespace Nsos.CpuModel
@@ -149,5 +163,73 @@ theorem reserved {ts : List Nat} {b l' : Nat → Nat} {es} {x : Nat} (hnd : ts.N
     have hs := run_sum hnd hx h hready hpos
     have hle := le_sumOn (f := l') hx
     omega
+
+/-! ### *Handoff* -/
+
+/-- La primera cell de `ts` que quiere correr y tiene reserva. -/
+def first (ts : List Nat) (left : Nat → Nat) (ready : Nat → Bool) : Option Nat :=
+  ts.find? fun y => ready y && decide (0 < left y)
+
+/-- La elección del scheduler con un posible destino de *handoff*. Sin
+nadie con reserva da `none`: `tick` no cobra nada y el kernel puede darle la
+CPU a cualquiera (al destino del handoff, si está listo). -/
+def pick (ts : List Nat) (left : Nat → Nat) (ready : Nat → Bool) (hint : Option Nat) :
+    Option Nat :=
+  match hint with
+  | some h => if h ∈ ts ∧ ready h = true ∧ 0 < left h then some h else first ts left ready
+  | none => first ts left ready
+
+theorem first_ok {ts : List Nat} {left : Nat → Nat} {ready : Nat → Bool}
+    (hs : someReady ts left ready = true) :
+    ∃ x, first ts left ready = some x ∧ x ∈ ts ∧ ready x = true ∧ 0 < left x := by
+  simp only [someReady, List.any_eq_true] at hs
+  obtain ⟨y, hy, hp⟩ := hs
+  cases hf : first ts left ready with
+  | none =>
+    have := List.find?_eq_none.1 hf y hy
+    exact absurd hp this
+  | some x =>
+    have hp' : (ready x && decide (0 < left x)) = true := List.find?_some hf
+    have hm : x ∈ ts := List.mem_of_find?_eq_some hf
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hp'
+    exact ⟨x, rfl, hm, hp'.1, hp'.2⟩
+
+theorem tick_some_of {ts : List Nat} {left : Nat → Nat} {ready : Nat → Bool} {x : Nat}
+    (hx : x ∈ ts) (hr : ready x = true) (hl : 0 < left x) :
+    tick ts left ready (some x) = some (upd left x (left x - 1)) := by
+  have hs := someReady_of hx hr hl
+  simp [tick, hs, hx, hr, hl]
+
+/-- **El handoff respeta las reservas**: la elección de `pick` siempre es
+un paso válido del período. -/
+theorem tick_pick (ts : List Nat) (left : Nat → Nat) (ready : Nat → Bool)
+    (hint : Option Nat) : (tick ts left ready (pick ts left ready hint)).isSome = true := by
+  by_cases hs : someReady ts left ready = true
+  · have hp : ∃ x, pick ts left ready hint = some x ∧ x ∈ ts ∧ ready x = true ∧ 0 < left x := by
+      cases hint with
+      | none => exact first_ok hs
+      | some h =>
+        by_cases hc : h ∈ ts ∧ ready h = true ∧ 0 < left h
+        · refine ⟨h, ?_, hc⟩
+          show (if h ∈ ts ∧ ready h = true ∧ 0 < left h then some h else first ts left ready)
+            = some h
+          rw [if_pos hc]
+        · obtain ⟨x, hf, hx⟩ := first_ok hs
+          refine ⟨x, ?_, hx⟩
+          show (if h ∈ ts ∧ ready h = true ∧ 0 < left h then some h else first ts left ready)
+            = some x
+          rw [if_neg hc]
+          exact hf
+    obtain ⟨x, he, hx, hr, hl⟩ := hp
+    rw [he, tick_some_of hx hr hl]
+    rfl
+  · simp [tick, hs]
+
+/-- Con reserva, el destino del handoff es el elegido. -/
+theorem pick_hint {ts : List Nat} {left : Nat → Nat} {ready : Nat → Bool} {h : Nat}
+    (hx : h ∈ ts) (hr : ready h = true) (hl : 0 < left h) :
+    pick ts left ready (some h) = some h := by
+  show (if h ∈ ts ∧ ready h = true ∧ 0 < left h then some h else first ts left ready) = some h
+  rw [if_pos ⟨hx, hr, hl⟩]
 
 end Nsos.CpuModel

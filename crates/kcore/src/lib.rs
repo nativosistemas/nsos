@@ -27,6 +27,7 @@ pub mod paging_arm64;
 pub mod platform;
 pub mod quota;
 pub mod ring;
+pub mod sched;
 pub mod smmu;
 pub mod vtd;
 pub mod wait;

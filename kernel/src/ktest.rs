@@ -903,6 +903,11 @@ pub fn run_cells() -> bool {
         "caos: 50000 syscalls al azar y termina con 0",
         status("caos") == Some(Exited(0)),
     );
+    // `cliente` le hace sus pedidos a `contador` con `channel_call`.
+    check(
+        "handoff: channel_call le pasó la CPU al servidor",
+        sched::handoffs() > 0,
+    );
     check(
         "espera: semántica de wait y channel_call y termina con 0",
         status("espera") == Some(Exited(0)),

@@ -746,3 +746,24 @@ Dos huecos chicos del [modelo de amenazas](amenazas.md).
   `NoMemory` sin dormir: paso nuevo `fail` en `Wait.lean`, con el mismo
   invariante. ktest `cuotas: las listas de espera se cobran y se
   devuelven`.
+
+## *Handoff* en `channel_call` (hecho)
+
+Primera mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
+
+* Antes, el servidor que despertaba un `channel_call` se ponía al final de
+  la cola de listos y el cliente, al bloquearse esperando la respuesta, le
+  pasaba la CPU al primero de la cola. Ahora `channel_call` arma un
+  *handoff* (`sched::handoff_arm`): el primer hilo que despierta el pedido
+  es el destino, y cuando el cliente deja la CPU corre él, aunque no sea el
+  primero de la cola.
+* El handoff no se salta las reservas de CPU: la elección la hace
+  `nsos_kcore::sched::pick`, y un servidor sin reserva no se adelanta a una
+  cell que la tiene. Modelo antes del código: `pick` y `tick_pick` en
+  `Cpu.lean` (la elección es un paso válido del período, así que
+  `reserved` sigue valiendo; mutación: no mirar la reserva del destino).
+  Kani sobre el código real: `pick_respects_reserves`, con la misma
+  mutación.
+* ktest `handoff: channel_call le pasó la CPU al servidor` (`cliente` le
+  pide a `contador` con `channel_call`), y la línea final de la prueba
+  cuenta los handoffs.

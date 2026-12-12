@@ -40,7 +40,7 @@ de lo ya hecho está en el [historial](historial.md).
 2. Red: SSH desde la consola ([ssh.md](ssh.md)), DHCP y DNS
    ([red.md](red.md)) ya andan. Sigue guardar las claves de los servidores
    (`known_hosts`) en el almacén.
-3. Handoff y SMP.
+3. SMP (el *handoff* en `channel_call` ya está).
 
 ## Riesgos
 

@@ -25,7 +25,7 @@ conecta con el modelo mediante **tests derivados del modelo** (ver abajo).
 | `Nsos/MigrationContract.lean` | La migración de `Migration.lean` sigue los contratos `handover` y `restore`. |
 | `Nsos/ContractId.lean` | El contrato de cada canal (`Sys.contract`) no cambia. |
 | `Nsos/Quota.lean` | Cuotas de memoria por supervisor: cada cell gasta solo su cuota, `cell_spawn` le pasa parte de la suya a la hija y al morir vuelve al supervisor (modelo antes del código). |
-| `Nsos/Cpu.lean` | Reservas de CPU: con las reservas sumando como mucho el período, un scheduler que le da la CPU primero a quien tiene reserva le cumple la suya a cada cell (modelo antes del código). |
+| `Nsos/Cpu.lean` | Reservas de CPU: con las reservas sumando como mucho el período, un scheduler que le da la CPU primero a quien tiene reserva le cumple la suya a cada cell (modelo antes del código). El *handoff* de `channel_call` respeta esa regla (`tick_pick`). |
 | `Nsos/Clock.lean` | El reloj fino es un derecho: sin la capacidad `Clock`, `clock_monotonic` da múltiplos de 1 ms, monótonos y sin perder granos enteros; el valor fino solo sale con un `Clock` con `READ`. |
 | `Nsos/Iommu.lean` | IOMMU: un dispositivo solo hace DMA a los objetos que el kernel creó para él, también con la IOTLB y al soltar objetos (modelo antes del código; lo implementan VT-d en x86_64 y SMMUv3 en ARM64). |
 | `Nsos/IntRemap.lean` | Remapeo de interrupciones: solo el IOAPIC dispara interrupciones, con los vectores de sus líneas (modelo antes del código). |
@@ -300,10 +300,16 @@ Reservas de CPU (`Nsos/Cpu.lean`, antes del código del scheduler):
 * `CpuModel.tick_sum`, `run_sum`: cada unidad en que alguien con reserva
   quiere correr se descuenta de una reserva.
 
+* `CpuModel.tick_pick`: la elección del kernel con *handoff* (`pick`: el
+  destino si tiene reserva, si no la primera cell lista con reserva) es
+  siempre un paso válido del período, así que `reserved` vale con handoff.
+  `pick_hint`: con reserva, el destino corre.
+
 Mutaciones que rompen `tick_sum`: que el scheduler pueda elegir a una cell
 sin reserva habiendo otra con reserva lista, no descontarle la unidad a
 quien corrió, y dejar la CPU sin dar a nadie con reserva habiendo alguno
-listo.
+listo. Darle la CPU al destino del handoff sin mirar su reserva rompe
+`tick_pick`.
 
 Reloj (`Nsos/Clock.lean`, junto con el código):
 
