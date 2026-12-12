@@ -68,7 +68,7 @@ mod tests {
         let mut prev = 0u64;
         for t in values() {
             let c = coarse(t);
-            assert!(c <= t && t - c < G && c % G == 0);
+            assert!(c <= t && t - c < G && c.is_multiple_of(G));
             // Otro instante más adelante: alguno en el mismo grano, otro a
             // `k` granos enteros.
             let small = t % 997;
