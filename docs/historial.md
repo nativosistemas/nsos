@@ -734,8 +734,8 @@ Dos huecos chicos del [modelo de amenazas](amenazas.md).
   milisegundos enteros, así que no cambia nada). El contador de la CPU deja de leerse desde
   las cells: CR4.TSD en x86_64 (`rdtsc` da #GP); en ARM64 ya lo impedía
   `CNTKCTL_EL1` = 0. Modelo `Clock.lean` (monotonía, granos enteros, el
-  valor fino solo con la capacidad) y Kani `coarse_any`, `coarse_monotone`,
-  `coarse_keeps_whole_granules`. La cell `reloj` lo prueba en QEMU (con la
+  valor fino solo con la capacidad); Kani no termina con el resto de 64
+  bits, así que sobre `u64` lo comprueban tests en el host. La cell `reloj` lo prueba en QEMU (con la
   capacidad, sin `READ`, y leyendo el contador, que la termina); `intruso`,
   los abusos sin capacidad.
 * Listas de espera (punto 4): cada registro en la lista de espera de un

@@ -8,8 +8,12 @@
 //! monótono, así que los plazos y las esperas siguen andando; lo que se pierde
 //! es la resolución que hace falta para medir un acierto o un fallo de caché.
 //!
-//! El modelo de Lean (`verification/lean/Nsos/Clock.lean`) y las pruebas de
-//! Kani de este archivo demuestran las mismas propiedades sobre `coarse`.
+//! El modelo de Lean (`verification/lean/Nsos/Clock.lean`) demuestra las
+//! propiedades de `coarse` para cualquier natural. No hay prueba de Kani:
+//! con el resto de una división de 64 bits por una constante que no es
+//! potencia de 2, el razonador no termina (ver `verification/kani.md`,
+//! "Límites"). Los tests de abajo comprueban las mismas propiedades sobre
+//! `u64`, también cerca de `u64::MAX`.
 
 use nsos_abi::syscall::CLOCK_COARSE_NS;
 
@@ -42,6 +46,46 @@ mod tests {
         assert_eq!(coarse(a + 1) - coarse(a), G);
     }
 
+    /// Generador lineal congruente: muchos valores de 64 bits repartidos, con
+    /// los bits altos también.
+    fn values() -> impl Iterator<Item = u64> {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        core::iter::repeat_with(move || {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            x
+        })
+        .take(200_000)
+        .chain([0, 1, G - 1, G, G + 1, u64::MAX - 1, u64::MAX])
+    }
+
+    /// Las propiedades del modelo de Lean (`coarse_le`, `lt_coarse_add`,
+    /// `coarse_mod`, `coarse_mono`, `coarse_same_granule`,
+    /// `coarse_whole_granules`) sobre `u64`.
+    #[test]
+    fn lean_properties_on_u64() {
+        let mut prev = 0u64;
+        for t in values() {
+            let c = coarse(t);
+            assert!(c <= t && t - c < G && c % G == 0);
+            // Otro instante más adelante: alguno en el mismo grano, otro a
+            // `k` granos enteros.
+            let small = t % 997;
+            let k = (prev % 50) + 1;
+            for b in [t.saturating_add(small), t.saturating_add(k * G)] {
+                assert!(coarse(t) <= coarse(b));
+                if b - c < G {
+                    assert_eq!(coarse(t), coarse(b));
+                }
+                if b - t >= k * G {
+                    assert!(coarse(b) - coarse(t) >= k * G);
+                }
+            }
+            prev = t;
+        }
+    }
+
     #[test]
     fn monotone_on_a_walk() {
         let mut last = 0;
@@ -52,53 +96,5 @@ mod tests {
             assert!(c >= last && c <= t);
             last = c;
         }
-    }
-}
-
-/// Pruebas de Kani (ver `verification/kani.md`).
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    const G: u64 = CLOCK_COARSE_NS;
-
-    /// Con cualquier instante: el valor grueso no pasa del verdadero, está a
-    /// menos de un grano de él y es múltiplo del grano.
-    #[kani::proof]
-    fn coarse_any() {
-        let t: u64 = kani::any();
-        let c = coarse(t);
-        assert!(c <= t);
-        assert!(t - c < G);
-        assert!(c % G == 0);
-    }
-
-    /// Monótono: si el reloj verdadero no retrocede, el grueso tampoco; y dos
-    /// instantes del mismo grano dan lo mismo (no se ve nada adentro del
-    /// grano).
-    #[kani::proof]
-    fn coarse_monotone() {
-        let a: u64 = kani::any();
-        let b: u64 = kani::any();
-        kani::assume(a <= b);
-        assert!(coarse(a) <= coarse(b));
-        if b - coarse(a) < G {
-            assert!(coarse(a) == coarse(b));
-        }
-    }
-
-    /// Un intervalo de granos enteros se ve entero: si pasaron al menos `d`
-    /// nanosegundos, con `d` múltiplo del grano, el reloj grueso avanzó al
-    /// menos `d`. Por eso un plazo de `wait` de 20 ms medido con el reloj
-    /// grueso (la cell `espera`) no parece vencido antes de tiempo.
-    #[kani::proof]
-    fn coarse_keeps_whole_granules() {
-        let a: u64 = kani::any();
-        let k: u64 = kani::any();
-        let b: u64 = kani::any();
-        kani::assume(k <= u64::MAX / G);
-        let d = k * G;
-        kani::assume(a.checked_add(d).is_some_and(|e| e <= b));
-        assert!(coarse(b) >= coarse(a) + d);
     }
 }
