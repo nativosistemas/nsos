@@ -37,9 +37,9 @@ de lo ya hecho está en el [historial](historial.md).
 1. Raspberry Pi 4: probar en la placa (guía en
    [`raspberry-pi.md`](raspberry-pi.md)) y, después, el PCIe de la Pi (USB) y
    la Ethernet (GENET). La Pi 5 después.
-2. Red: SSH desde la consola ya anda ([ssh.md](ssh.md)). Siguen DHCP y
-   DNS, y después guardar las claves de los servidores (`known_hosts`) en
-   el almacén.
+2. Red: SSH desde la consola ([ssh.md](ssh.md)), DHCP y DNS
+   ([red.md](red.md)) ya andan. Sigue guardar las claves de los servidores
+   (`known_hosts`) en el almacén.
 3. Huecos chicos del [modelo de amenazas](amenazas.md), con poco código
    cada uno: bajar la resolución de `clock_monotonic` para las cells sin un
    derecho específico (parte de los canales laterales, punto 1) y cobrar las

@@ -235,7 +235,7 @@ como violación. Ningún cliente del sistema lo mandaba.
 | `block` | `almacen` ↔ `virtblk` | `Ready: Info → Asking`, `Read`/`Write`/`Flush → Busy`; `Asking: Geometry → Ready`; `Busy: Done → Ready` | 1 |
 | `net` (flujo) | `enlace` ↔ `virtnet` | `Open: Send → Open` (cliente), `Recv → Open` (servidor) | sin cota |
 | `eth` (flujo) | `red` ↔ `virtnet` | `Open: Tx → Open` (cliente), `Rx → Open`, `Mac → Open` (servidor) | sin cota; tramas en pedazos, el driver manda sin esperar |
-| `tcp` | un cliente ↔ `red` | `Ready: Connect → Connecting`; `Connecting: Connected → Ready, Refused → Ready` | 1 |
+| `tcp` | un cliente ↔ `red` | `Ready: Connect → Connecting, Resolve → Resolving`; `Connecting: Connected → Ready, Refused → Ready`; `Resolving: Resolved → Ready, Unresolved → Ready` | 1 |
 | `tcp_data` (flujo) | un cliente ↔ `red` (una conexión) | `Open: Send → Open` (cliente), `Recv → Open` (servidor) | sin cota; `red` manda sin esperar y sin perder (TCP frena al otro lado) |
 | `terminal` (flujo) | `consola` ↔ el kernel | `Open: Out → Open` (cliente), `Keys → Open` (servidor) | sin cota; el kernel manda sin esperar y descarta |
 

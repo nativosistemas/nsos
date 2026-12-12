@@ -694,3 +694,28 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   paramiko en el host; clave rechazada, contraseñas malas, la buena con la
   shell y `~.`, y el servidor que cierra. Aceptar la clave sin preguntar,
   ignorar `~.` o mostrar la contraseña lo hacen fallar (también en el host).
+
+## DHCP y DNS (hecho)
+
+* `red` pide la dirección por DHCP cuando la configuración del kernel trae
+  `0.0.0.0` (ahora siempre): en QEMU toma 10.0.2.15/24, la puerta de enlace
+  y el servidor DNS. Una dirección distinta de cero sigue siendo fija. Los
+  pedidos que llegan antes de tener dirección esperan, con su plazo.
+* Modelo primero: el contrato `tcp` suma `Resolve` → `Resolved` o
+  `Unresolved` (`Contract.tcp`, cota 1, un pedido por vez de la clase que
+  sea). Dos mutaciones (`tcpResolveNoWait`: sin esperar la respuesta, sin
+  cota; `tcpResolveNondet`: una respuesta con dos destinos) hacen fallar el
+  control, también en Rust.
+* `crates/tcpip`: los clientes DHCP y DNS de smoltcp (`socket-dhcpv4`,
+  `socket-dns`), `Net::resolve`, `lookup`, `cancel_resolve` y `ipv4`, y
+  `valid_name`. Probada en el host contra un router de mentira (ARP, DHCP
+  y DNS). La semilla de la pila sale ahora de la syscall `random`: antes era
+  cero, así que los números de secuencia de TCP y, con DNS, los
+  identificadores de las consultas eran previsibles.
+* Consola: `dns <nombre> [servidor]`, y `tcp` y `ssh` aceptan nombres.
+* `terminal-test.py`: DHCP con el servidor de QEMU y un servidor DNS propio
+  en el host (puerto 53, que en la CI se habilita con `sysctl`).
+* De paso: el primer intento puso el nombre antes del servidor en
+  `Resolve`, y `red` descartaba el pedido sin contestar (un `Bytes` tiene
+  que ir al final del mensaje: toma el resto). Lo encontró la prueba en
+  QEMU; la consola quedaba esperando. Ver [red.md](red.md).
