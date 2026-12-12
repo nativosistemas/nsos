@@ -21,7 +21,7 @@ pub const fn allowed(t: ObjectType) -> u32 {
         ObjectType::Channel => signals::READABLE | signals::WRITABLE | signals::PEER_CLOSED,
         ObjectType::Cell => signals::CELL_EXITED,
         ObjectType::Irq => signals::IRQ_PENDING,
-        ObjectType::Memory | ObjectType::IoPorts | ObjectType::Image => 0,
+        ObjectType::Memory | ObjectType::IoPorts | ObjectType::Image | ObjectType::Clock => 0,
     }
 }
 
@@ -201,7 +201,7 @@ mod proofs {
 
     fn any_type() -> ObjectType {
         let v: u32 = kani::any();
-        kani::assume(v >= 1 && v <= 6);
+        kani::assume(v >= 1 && v <= 7);
         ObjectType::from_raw(v).unwrap()
     }
 

@@ -120,7 +120,7 @@ entra en Kani; lo cubren tests en el host con árboles alterados.
 * `SCTLR_EL1.UMA` = 0: una cell no puede enmascarar interrupciones.
 * `CNTKCTL_EL1` = 0: una cell no puede leer ni programar los timers (no
   frena el del scheduler; tampoco tiene un reloj de alta resolución propio:
-  usa `clock_monotonic`).
+  usa `clock_monotonic`, que sin la capacidad `Clock` da múltiplos de 1 ms).
 * `CPACR_EL1.FPEN` = 0: cualquier instrucción FP/SIMD es una excepción (en
   una cell, la termina).
 * `SCTLR_EL1.SPAN` = 0: PAN se vuelve a poner en cada excepción.

@@ -87,6 +87,11 @@ pub enum ObjectType {
     IoPorts = 5,
     /// Imagen ejecutable (ELF validado) a partir de la cual crear cells.
     Image = 6,
+    /// El reloj fino: con `READ`, `clock_monotonic` da nanosegundos; sin
+    /// esta capacidad, solo múltiplos de
+    /// [`CLOCK_COARSE_NS`](crate::syscall::CLOCK_COARSE_NS). Lo crea solo el
+    /// kernel al arrancar.
+    Clock = 7,
 }
 
 impl ObjectType {
@@ -99,6 +104,7 @@ impl ObjectType {
             4 => ObjectType::Irq,
             5 => ObjectType::IoPorts,
             6 => ObjectType::Image,
+            7 => ObjectType::Clock,
             _ => return None,
         })
     }
@@ -121,6 +127,8 @@ impl ObjectType {
                     ObjectType::Irq => Rights::CONTROL.0,
                     ObjectType::IoPorts => Rights::READ.0 | Rights::WRITE.0,
                     ObjectType::Image => Rights::EXEC.0,
+                    // READ en un reloj = leerlo con resolución de ns.
+                    ObjectType::Clock => Rights::READ.0,
                 },
         )
     }
@@ -332,7 +340,9 @@ mod tests {
         // Cells selladas: la memoria nunca se ejecuta; solo una imagen.
         assert!(!ObjectType::Memory.valid_rights().contains(Rights::EXEC));
         assert!(ObjectType::Image.valid_rights().contains(Rights::EXEC));
-        for v in 1..=6 {
+        assert!(ObjectType::Clock.valid_rights().contains(Rights::READ));
+        assert!(!ObjectType::Clock.valid_rights().contains(Rights::WRITE));
+        for v in 1..=7 {
             let t = ObjectType::from_raw(v).unwrap();
             assert_eq!(t as u32, v);
         }

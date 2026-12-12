@@ -276,8 +276,13 @@ pub fn harden() {
     if smap {
         cr4 |= 1 << 21;
     }
-    // SAFETY: solo se activan bits que CPUID reporta; ninguno afecta al
-    // kernel, que no ejecuta ni toca páginas de usuario.
+    // TSD: `rdtsc` y `rdtscp` desde ring 3 dan #GP. Las cells miden el tiempo
+    // con `clock_monotonic`, grueso sin la capacidad `Clock`
+    // (`docs/amenazas.md`, punto 1); con el TSC lo tendrían fino igual.
+    cr4 |= 1 << 2;
+    // SAFETY: SMEP y SMAP solo si CPUID los reporta, y TSD existe en toda
+    // CPU de 64 bits; ninguno afecta al kernel, que no ejecuta ni toca
+    // páginas de usuario y lee el TSC en ring 0.
     unsafe { cpu::write_cr4(cr4) };
     SMEP.store(smep, Ordering::Relaxed);
     SMAP.store(smap, Ordering::Relaxed);

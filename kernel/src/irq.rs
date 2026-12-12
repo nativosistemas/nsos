@@ -14,8 +14,8 @@
 //! Invariante (`IrqModel.Inv`): con dueño, la línea está enmascarada
 //! exactamente cuando hay `IRQ_PENDING`; sin dueño, enmascarada.
 
-use crate::sched::{self, ThreadId};
 use crate::sync::IrqSpinLock;
+use crate::waitlist::{self, WaitList};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +33,7 @@ struct State {
     /// `IRQ_PENDING`.
     pending: bool,
     /// Hilos esperando `IRQ_PENDING` con `wait`.
-    waiters: Vec<ThreadId>,
+    waiters: WaitList,
 }
 
 /// Una línea de interrupción con dueño.
@@ -58,7 +58,7 @@ pub fn claim(line: u32) -> Option<Arc<IrqLine>> {
         line,
         state: IrqSpinLock::new(State {
             pending: false,
-            waiters: Vec::new(),
+            waiters: WaitList::new(),
         }),
     });
     LINES.lock().push((line, Arc::downgrade(&obj)));
@@ -82,11 +82,9 @@ pub fn on_irq(line: u32) {
         let mut st = obj.state.lock();
         st.pending = true;
         DELIVERED.fetch_add(1, Ordering::Relaxed);
-        core::mem::take(&mut st.waiters)
+        st.waiters.take()
     };
-    for t in waiters {
-        sched::wake(t);
-    }
+    waitlist::wake(waiters);
 }
 
 impl IrqLine {
@@ -100,15 +98,12 @@ impl IrqLine {
 
     /// Paso `scan` de `wait`: ¿hay `IRQ_PENDING`? Si no y `register`, deja
     /// anotado al hilo actual (lo despierta `on_irq`).
-    pub fn watch(&self, register: bool) -> bool {
+    pub fn watch(&self, register: bool) -> Result<bool, nsos_abi::Error> {
         let mut st = self.state.lock();
         if !st.pending && register {
-            let me = sched::current();
-            if !st.waiters.contains(&me) {
-                st.waiters.push(me);
-            }
+            st.waiters.add_current()?;
         }
-        st.pending
+        Ok(st.pending)
     }
 }
 
