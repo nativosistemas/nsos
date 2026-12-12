@@ -3,8 +3,8 @@
 //! Arranca sin ninguna capacidad e intenta abusar del kernel: handles que no
 //! tiene, punteros al kernel o a su propio código, tipos de objeto
 //! equivocados, derechos que no tiene, y cada syscall de memoria, puertos,
-//! cells y espera con argumentos inválidos. Cada intento debe fallar con el error
-//! esperado. Para probar derechos se fabrica sus propios objetos (canales y
+//! cells, espera y reloj con argumentos inválidos. Cada intento debe fallar
+//! con el error esperado. Para probar derechos se fabrica sus propios objetos (canales y
 //! memoria) y los atenúa. Al final lee memoria del kernel, lo que debe
 //! producir un fallo de página: el kernel termina esta cell y sigue
 //! funcionando.
@@ -94,6 +94,60 @@ fn random_checks() -> bool {
 }
 
 /// Abusos con objetos propios: memoria, canales, puertos y cells.
+/// La syscall `clock_monotonic` sin la capacidad `Clock`: el reloj grueso,
+/// de a `CLOCK_COARSE_NS`, que no retrocede; y con un handle que no es un
+/// reloj con `READ`, un error (nunca el reloj fino).
+fn clock_checks() -> bool {
+    use nsos_rt::abi::syscall::CLOCK_COARSE_NS;
+    use Syscall::ClockMonotonic;
+    let a = s4(ClockMonotonic, 0, 0, 0, 0);
+    let b = s4(ClockMonotonic, 0, 0, 0, 0);
+    let coarse = matches!((a, b), (Ok(a), Ok(b))
+        if a.is_multiple_of(CLOCK_COARSE_NS) && b.is_multiple_of(CLOCK_COARSE_NS) && b >= a);
+    println!(
+        "intruso: {:<42} -> {}",
+        "el reloj sin capacidad es grueso y monótono",
+        if coarse { "sí" } else { "¡NO!" }
+    );
+    let mut ok = coarse;
+    ok &= expect(
+        "reloj fino con un handle que no tengo",
+        s4(
+            ClockMonotonic,
+            CapHandle::new(1, 0).unwrap().0 as u64,
+            0,
+            0,
+            0,
+        ),
+        Error::BadHandle,
+    );
+    ok &= expect(
+        "reloj fino con un handle de 64 bits",
+        s4(ClockMonotonic, 1 << 32, 0, 0, 0),
+        Error::InvalidArgs,
+    );
+    let Ok(mem) = mem_create(4096) else {
+        println!("intruso: no pude crear mi memoria");
+        return false;
+    };
+    ok &= expect(
+        "reloj fino con una memoria",
+        s4(ClockMonotonic, mem.0 as u64, 0, 0, 0),
+        Error::WrongType,
+    );
+    if let Ok(w) = cap_dup(mem, Rights::WRITE) {
+        ok &= expect(
+            "reloj fino con una memoria sin READ",
+            s4(ClockMonotonic, w.0 as u64, 0, 0, 0),
+            Error::AccessDenied,
+        );
+    } else {
+        println!("intruso: no pude atenuar mi memoria");
+        ok = false;
+    }
+    ok
+}
+
 fn abuse_objects() -> bool {
     use Syscall::*;
     let (Ok(mem), Ok((a, b))) = (mem_create(4096), channel_create()) else {
@@ -420,6 +474,7 @@ fn main() -> i32 {
         Error::InvalidArgs,
     );
     ok &= random_checks();
+    ok &= clock_checks();
     ok &= expect(
         "syscall inexistente",
         decode_ret(raw_syscall(9999, 0, 0, 0, 0)),

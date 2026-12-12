@@ -245,6 +245,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cell-reloj"
+version = "0.1.0"
+dependencies = [
+ "nsos-rt",
+]
+
+[[package]]
 name = "cell-sellada"
 version = "0.1.0"
 dependencies = [

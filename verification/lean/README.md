@@ -26,6 +26,7 @@ conecta con el modelo mediante **tests derivados del modelo** (ver abajo).
 | `Nsos/ContractId.lean` | El contrato de cada canal (`Sys.contract`) no cambia. |
 | `Nsos/Quota.lean` | Cuotas de memoria por supervisor: cada cell gasta solo su cuota, `cell_spawn` le pasa parte de la suya a la hija y al morir vuelve al supervisor (modelo antes del código). |
 | `Nsos/Cpu.lean` | Reservas de CPU: con las reservas sumando como mucho el período, un scheduler que le da la CPU primero a quien tiene reserva le cumple la suya a cada cell (modelo antes del código). |
+| `Nsos/Clock.lean` | El reloj fino es un derecho: sin la capacidad `Clock`, `clock_monotonic` da múltiplos de 1 ms, monótonos y sin perder granos enteros; el valor fino solo sale con un `Clock` con `READ`. |
 | `Nsos/Iommu.lean` | IOMMU: un dispositivo solo hace DMA a los objetos que el kernel creó para él, también con la IOTLB y al soltar objetos (modelo antes del código; lo implementan VT-d en x86_64 y SMMUv3 en ARM64). |
 | `Nsos/IntRemap.lean` | Remapeo de interrupciones: solo el IOAPIC dispara interrupciones, con los vectores de sus líneas (modelo antes del código). |
 | `Nsos/Examples.lean` | Escenarios evaluados al compilar (ciclos de canales, dos cells esperando, handles viejos). |
@@ -303,6 +304,19 @@ Mutaciones que rompen `tick_sum`: que el scheduler pueda elegir a una cell
 sin reserva habiendo otra con reserva lista, no descontarle la unidad a
 quien corrió, y dejar la CPU sin dar a nadie con reserva habiendo alguno
 listo.
+
+Reloj (`Nsos/Clock.lean`, junto con el código):
+
+* `ClockModel.coarse_le`, `lt_coarse_add`, `coarse_mod`: el reloj grueso
+  no pasa del verdadero, está a menos de un grano y es múltiplo del grano.
+* `ClockModel.coarse_mono`, `coarse_same_granule`,
+  `coarse_whole_granules`: no retrocede, no ve nada adentro de un grano y
+  ve enteros los granos que pasaron.
+* `ClockModel.fine_needs_clock`: un valor que no es múltiplo del grano solo
+  sale con una capacidad `Clock` con `READ`.
+
+Mutaciones que las rompen: redondear hacia arriba, no redondear, y dar el
+reloj fino con un `Clock` sin `READ` o con cualquier capacidad.
 
 ## Tests derivados del modelo
 

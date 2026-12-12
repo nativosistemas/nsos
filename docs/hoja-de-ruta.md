@@ -40,11 +40,7 @@ de lo ya hecho está en el [historial](historial.md).
 2. Red: SSH desde la consola ya anda ([ssh.md](ssh.md)). Siguen DHCP y
    DNS, y después guardar las claves de los servidores (`known_hosts`) en
    el almacén.
-3. Huecos chicos del [modelo de amenazas](amenazas.md), con poco código
-   cada uno: bajar la resolución de `clock_monotonic` para las cells sin un
-   derecho específico (parte de los canales laterales, punto 1) y cobrar las
-   listas de espera de `wait` a la cuota de memoria del kernel (punto 4).
-4. Handoff y SMP.
+3. Handoff y SMP.
 
 ## Riesgos
 

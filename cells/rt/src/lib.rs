@@ -512,9 +512,18 @@ impl Mapped {
     }
 }
 
-/// Reloj monótono en nanosegundos desde el arranque.
+/// Reloj monótono desde el arranque, en nanosegundos pero redondeado hacia
+/// abajo a un múltiplo de [`abi::syscall::CLOCK_COARSE_NS`] (1 ms): alcanza
+/// para plazos y medidas largas. Para medir tiempos finos hace falta la
+/// capacidad `Clock` ([`clock_fine_ns`]).
 pub fn clock_ns() -> u64 {
     syscall4(Syscall::ClockMonotonic, 0, 0, 0, 0).max(0) as u64
+}
+
+/// Reloj monótono en nanosegundos, sin redondear: pide una capacidad `Clock`
+/// con `READ`. Con otro handle da error (y no el reloj grueso).
+pub fn clock_fine_ns(clock: CapHandle) -> SysResult<u64> {
+    decode_ret(syscall4(Syscall::ClockMonotonic, clock.0 as u64, 0, 0, 0))
 }
 
 /// Llena `buf` con bytes al azar del generador del kernel (syscall

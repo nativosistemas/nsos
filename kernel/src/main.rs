@@ -28,6 +28,7 @@ mod syscall;
 mod terminal;
 mod trap;
 mod usercopy;
+mod waitlist;
 
 use arch::cpu;
 use boot::limine::{self, MemKind};
@@ -402,6 +403,9 @@ pub fn boot_demo_cells() -> Result<(), &'static str> {
     cell::spawn("desmapeo", desmapeo, alloc::vec![]).map_err(report)?;
     let sellada = module("sellada").ok_or("falta el módulo sellada")?;
     cell::spawn("sellada", sellada, alloc::vec![]).map_err(report)?;
+    let reloj = module("reloj").ok_or("falta el módulo reloj")?;
+    cell::spawn_with_quota("reloj", reloj, alloc::vec![cell::clock_cap()], SMALL_QUOTA)
+        .map_err(report)?;
     let glotona = module("glotona").ok_or("falta el módulo glotona")?;
     cell::spawn_with_quota("glotona", glotona, alloc::vec![], GLOTONA_QUOTA).map_err(report)?;
     // Reservas de CPU: `puntual` con reserva y varias `acaparadora` sin
@@ -412,7 +416,9 @@ pub fn boot_demo_cells() -> Result<(), &'static str> {
             .map_err(report)?;
     }
     let puntual = module("puntual").ok_or("falta el módulo puntual")?;
-    cell::spawn_with_reserve("puntual", puntual, alloc::vec![], SMALL_QUOTA, PUNTUAL_CPU)
+    // `puntual` mide huecos de 200 µs: necesita el reloj fino.
+    let clock = alloc::vec![cell::clock_cap()];
+    cell::spawn_with_reserve("puntual", puntual, clock, SMALL_QUOTA, PUNTUAL_CPU)
         .map_err(report)?;
     let parlanchina = module("parlanchina").ok_or("falta el módulo parlanchina")?;
     cell::spawn_with_quota("parlanchina", parlanchina, alloc::vec![], SMALL_QUOTA)

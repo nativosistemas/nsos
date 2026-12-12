@@ -694,3 +694,29 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   paramiko en el host; clave rechazada, contraseñas malas, la buena con la
   shell y `~.`, y el servidor que cierra. Aceptar la clave sin preguntar,
   ignorar `~.` o mostrar la contraseña lo hacen fallar (también en el host).
+
+## Reloj fino como derecho y listas de espera cobradas (hecho)
+
+Dos huecos chicos del [modelo de amenazas](amenazas.md).
+
+* Reloj (punto 1, canales laterales): sin la capacidad `Clock`,
+  `clock_monotonic` da el tiempo redondeado hacia abajo a 1 ms
+  (`kcore::clock::coarse`); con una capacidad `Clock` con `READ`, en
+  nanosegundos; con otro handle, un error. `Clock` es un tipo de objeto
+  nuevo (7) que crea solo el kernel al arrancar; lo reciben `puntual` (mide
+  huecos de 200 µs) y `bench`. Las demás cells usan `clock_ns` tal cual: sus
+  plazos son de milisegundos. El contador de la CPU deja de leerse desde
+  las cells: CR4.TSD en x86_64 (`rdtsc` da #GP); en ARM64 ya lo impedía
+  `CNTKCTL_EL1` = 0. Modelo `Clock.lean` (monotonía, granos enteros, el
+  valor fino solo con la capacidad) y Kani `coarse_any`, `coarse_monotone`,
+  `coarse_keeps_whole_granules`. La cell `reloj` lo prueba en QEMU (con la
+  capacidad, sin `READ`, y leyendo el contador, que la termina); `intruso`,
+  los abusos sin capacidad.
+* Listas de espera (punto 4): cada registro en la lista de espera de un
+  extremo de canal, de una cell o de una línea de interrupción
+  (`kernel/src/waitlist.rs`) se cobra a la memoria del kernel de la cell
+  que espera, y el despertar lo devuelve (también si la cell ya murió: va a
+  su supervisor). Sin cuota, `wait` y las syscalls que duermen devuelven
+  `NoMemory` sin dormir: paso nuevo `fail` en `Wait.lean`, con el mismo
+  invariante. ktest `cuotas: las listas de espera se cobran y se
+  devuelven`.
