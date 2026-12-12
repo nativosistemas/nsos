@@ -10,8 +10,9 @@ use crate::arch::paging::{flags, AddressSpace, PageSize, PAGE_SIZE};
 use crate::kprintln;
 use crate::mm::{self, phys_to_virt, pmm, PhysAddr};
 use crate::quota::{self, Account};
-use crate::sched::{self, ThreadId};
+use crate::sched;
 use crate::sync::IrqSpinLock;
+use crate::waitlist::{self, WaitList};
 use alloc::collections::BTreeMap;
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -72,6 +73,10 @@ pub enum KObject {
     Image(Arc<Image>),
     /// Línea de interrupción de un dispositivo (para su driver).
     Irq(Arc<crate::irq::IrqLine>),
+    /// El reloj de resolución fina: con `READ`, `clock_monotonic` no
+    /// redondea (`docs/amenazas.md`, punto 1). Hay uno solo y no tiene
+    /// estado; lo crea el kernel al arrancar, nunca una cell.
+    Clock,
 }
 
 impl KObject {
@@ -84,6 +89,7 @@ impl KObject {
             KObject::Cell(_) => ObjectType::Cell,
             KObject::Image(_) => ObjectType::Image,
             KObject::Irq(_) => ObjectType::Irq,
+            KObject::Clock => ObjectType::Clock,
         }
     }
     /// Identificador para depuración.
@@ -95,9 +101,13 @@ impl KObject {
             KObject::Cell(c) => Arc::as_ptr(c) as u64,
             KObject::Image(i) => Arc::as_ptr(i) as u64,
             KObject::Irq(i) => Arc::as_ptr(i) as u64,
+            KObject::Clock => core::ptr::addr_of!(CLOCK_KOID) as u64,
         }
     }
 }
+
+/// Solo para que el reloj tenga un `koid` fijo y distinto de los demás.
+static CLOCK_KOID: u8 = 0;
 
 /// Objeto de memoria: `pages` marcos físicos contiguos, a cero al crearse.
 /// Se libera cuando muere su última capacidad *y* su último mapeo. Sus
@@ -196,6 +206,17 @@ pub const IRQ_RIGHTS: Rights = Rights(Rights::CONTROL.0 | Rights::WAIT.0);
 /// Derechos de un rango de puertos para un driver.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub const PORT_RIGHTS: Rights = Rights(Rights::READ.0 | Rights::WRITE.0);
+/// Derechos del reloj fino que el kernel da al arrancar: leerlo, y pasarlo
+/// (atenuado si se quiere) a una cell hija.
+pub const CLOCK_RIGHTS: Rights = Rights(Rights::READ.0 | Rights::DUPLICATE.0 | Rights::GRANT.0);
+
+/// Una capacidad nueva al reloj fino.
+pub fn clock_cap() -> KCap {
+    Cap {
+        object: KObject::Clock,
+        rights: CLOCK_RIGHTS,
+    }
+}
 
 /// Capacidad del kernel.
 pub type KCap = Cap<KObject>;
@@ -367,26 +388,18 @@ struct Side {
     /// cells con el mismo extremo): con un solo lugar, la segunda espera
     /// pisaba a la primera y esa no se despertaba nunca (lo encontró el
     /// modelo de `verification/lean/Nsos/Ipc.lean`).
-    recv_waiters: Vec<ThreadId>,
+    recv_waiters: WaitList,
     /// Hilos esperando espacio para enviar *hacia* este extremo.
-    send_waiters: Vec<ThreadId>,
+    send_waiters: WaitList,
 }
 
-/// Registra al hilo actual en una lista de espera (una sola vez) y lo marca
-/// bloqueado.
-fn wait_on(list: &mut Vec<ThreadId>) {
-    let me = sched::current();
-    if !list.contains(&me) {
-        list.push(me);
-    }
+/// Registra al hilo actual en una lista de espera (una sola vez, pagando el
+/// registro) y lo marca bloqueado. Si su cuenta no alcanza, no lo marca:
+/// devuelve `NoMemory` y la syscall vuelve sin dormir.
+fn wait_on(list: &mut WaitList) -> Result<(), Error> {
+    list.add_current()?;
     sched::block_current();
-}
-
-/// Despierta a todos los hilos de una lista de espera y la vacía.
-fn wake_all(list: &mut Vec<ThreadId>) {
-    for t in core::mem::take(list) {
-        sched::wake(t);
-    }
+    Ok(())
 }
 
 /// Par de extremos conectados.
@@ -484,13 +497,13 @@ impl Endpoint {
         }
         if peer.queue.len() >= QUEUE_LIMIT {
             if wait {
-                wait_on(&mut peer.send_waiters);
+                wait_on(&mut peer.send_waiters)?;
             }
             return Err(Error::WouldBlock);
         }
         let msg = build()?;
         peer.queue.push_back(alloc::boxed::Box::new(msg));
-        wake_all(&mut peer.recv_waiters);
+        peer.recv_waiters.wake_all();
         Ok(())
     }
 
@@ -502,14 +515,14 @@ impl Endpoint {
         let peer_closed = sides[self.peer()].closed;
         let me = &mut sides[self.side];
         if let Some(m) = me.queue.pop_front() {
-            wake_all(&mut me.send_waiters);
+            me.send_waiters.wake_all();
             return Ok(*m);
         }
         if peer_closed {
             return Err(Error::PeerClosed);
         }
         if wait {
-            wait_on(&mut me.recv_waiters);
+            wait_on(&mut me.recv_waiters)?;
         }
         Err(Error::WouldBlock)
     }
@@ -522,7 +535,7 @@ impl Endpoint {
         let mut sides = self.pair.sides.lock();
         let me = &mut sides[self.side];
         me.queue.push_front(alloc::boxed::Box::new(m));
-        wake_all(&mut me.recv_waiters);
+        me.recv_waiters.wake_all();
     }
 
     /// Paso `scan` de `wait` para este extremo, bajo el lock del canal:
@@ -532,29 +545,28 @@ impl Endpoint {
     ///   `send` y el cierre de cualquiera de las dos puntas);
     /// * `WRITABLE` en la de quienes envían hacia el peer (la despiertan
     ///   `recv` del peer y el cierre).
-    pub fn watch(&self, wanted: u32, register: bool) -> u32 {
+    ///
+    /// Cada registro se cobra a la cell del hilo (`waitlist`); si no le
+    /// alcanza, `NoMemory` (paso `fail` del modelo: `wait` vuelve sin dormir).
+    pub fn watch(&self, wanted: u32, register: bool) -> Result<u32, Error> {
         use nsos_abi::cap::signals::{PEER_CLOSED, READABLE, WRITABLE};
         let mut sides = self.pair.sides.lock();
         if register {
-            let me = sched::current();
-            let add = |list: &mut Vec<ThreadId>| {
-                if !list.contains(&me) {
-                    list.push(me);
-                }
-            };
             if wanted & (READABLE | PEER_CLOSED) != 0 {
-                add(&mut sides[self.side].recv_waiters);
+                sides[self.side].recv_waiters.add_current()?;
             }
             if wanted & WRITABLE != 0 {
-                add(&mut sides[self.peer()].send_waiters);
+                sides[self.peer()].send_waiters.add_current()?;
             }
         }
-        nsos_kcore::wait::channel_signals(nsos_kcore::wait::ChannelState {
-            queued: sides[self.side].queue.len(),
-            peer_closed: sides[self.peer()].closed,
-            peer_queued: sides[self.peer()].queue.len(),
-            limit: QUEUE_LIMIT,
-        })
+        Ok(nsos_kcore::wait::channel_signals(
+            nsos_kcore::wait::ChannelState {
+                queued: sides[self.side].queue.len(),
+                peer_closed: sides[self.peer()].closed,
+                peer_queued: sides[self.peer()].queue.len(),
+                limit: QUEUE_LIMIT,
+            },
+        ))
     }
 }
 
@@ -567,16 +579,16 @@ impl Drop for Endpoint {
             let orphans = core::mem::take(&mut me.queue);
             // Todos los que esperaban en este extremo o en su peer: ninguno
             // puede seguir esperando (como `gc` en el modelo de Lean).
-            let mut waiters = core::mem::take(&mut me.recv_waiters);
-            waiters.append(&mut me.send_waiters);
+            let mut waiters = me.recv_waiters.take();
+            waiters.append(&mut me.send_waiters.take());
             let peer = &mut sides[1 - self.side];
-            waiters.append(&mut peer.recv_waiters);
-            waiters.append(&mut peer.send_waiters);
+            waiters.append(&mut peer.recv_waiters.take());
+            waiters.append(&mut peer.send_waiters.take());
             (orphans, waiters)
         };
-        for t in waiters {
-            sched::wake(t);
-        }
+        // Fuera del lock: al soltarse, cada registro se devuelve a quien lo
+        // pagó.
+        waitlist::wake(waiters);
         // Soltar fuera del lock: pueden contener extremos de este mismo canal.
         drop(orphans);
     }
@@ -616,7 +628,7 @@ pub struct Cell {
     /// vaya a volver a anillo 3.
     kill: AtomicBool,
     /// Cómo terminó (`None` mientras corre) e hilos esperando ese momento.
-    exit: IrqSpinLock<(Option<ExitStatus>, Vec<ThreadId>)>,
+    exit: IrqSpinLock<(Option<ExitStatus>, WaitList)>,
     /// Cuenta de memoria: todo marco de la cell se cobra acá.
     pub account: Arc<Account>,
 }
@@ -664,27 +676,26 @@ impl Cell {
     }
 
     /// Paso `scan` de `wait` para `CELL_EXITED`: ¿ya terminó? Si sigue viva
-    /// y `register`, deja anotado al hilo actual (lo despierta `terminate`).
-    pub fn watch_exit(&self, register: bool) -> bool {
+    /// y `register`, deja anotado al hilo actual (lo despierta `terminate`),
+    /// pagando el registro (`NoMemory` si no le alcanza).
+    pub fn watch_exit(&self, register: bool) -> Result<bool, Error> {
         let mut g = self.exit.lock();
         if g.0.is_none() && register {
-            let me = sched::current();
-            if !g.1.contains(&me) {
-                g.1.push(me);
-            }
+            g.1.add_current()?;
         }
-        g.0.is_some()
+        Ok(g.0.is_some())
     }
 
     /// Cómo terminó, o `None` si sigue viva. Con `wait`, si sigue viva deja
     /// al hilo actual registrado y marcado bloqueado (como `try_recv`).
-    pub fn exit_status(&self, wait: bool) -> Option<ExitStatus> {
+    /// `NoMemory` si no le alcanza para pagar el registro (y no lo marca).
+    pub fn exit_status(&self, wait: bool) -> Result<Option<ExitStatus>, Error> {
         let mut g = self.exit.lock();
         if g.0.is_none() && wait {
-            g.1.push(sched::current());
+            g.1.add_current()?;
             sched::block_current();
         }
-        g.0
+        Ok(g.0)
     }
 }
 
@@ -805,7 +816,7 @@ pub fn spawn_in(
         mappings: IrqSpinLock::new(Vec::new()),
         thread: AtomicU64::new(0),
         kill: AtomicBool::new(false),
-        exit: IrqSpinLock::new((None, Vec::new())),
+        exit: IrqSpinLock::new((None, WaitList::new())),
         account,
     });
     kprintln!(
@@ -954,11 +965,9 @@ pub fn terminate(cell: &Cell, status: ExitStatus) {
     let waiters = {
         let mut g = cell.exit.lock();
         g.0 = Some(status);
-        core::mem::take(&mut g.1)
+        g.1.take()
     };
-    for t in waiters {
-        sched::wake(t);
-    }
+    waitlist::wake(waiters);
 }
 
 impl Cell {

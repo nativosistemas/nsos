@@ -19,7 +19,12 @@ pub enum Syscall {
     Yield = 1,
     /// `exit(code) -> !`: termina la cell actual.
     Exit = 2,
-    /// `clock_monotonic() -> ns`.
+    /// `clock_monotonic(h_clock) -> ns`: nanosegundos desde el arranque.
+    /// Con `h_clock` = 0, redondeado hacia abajo a un múltiplo de
+    /// [`CLOCK_COARSE_NS`]: medir tiempos finos es la base de los canales
+    /// laterales (`docs/amenazas.md`, punto 1). Con una capacidad `Clock`
+    /// con `READ`, sin redondear. Cualquier otro handle es un error
+    /// (`BadHandle`, `WrongType`, `AccessDenied`).
     ClockMonotonic = 3,
     /// `random(ptr, len) -> len`: llena `[ptr, ptr + len)` con bytes al
     /// azar del generador del kernel (HMAC_DRBG). Como mucho
@@ -134,6 +139,9 @@ impl Syscall {
         })
     }
 }
+
+/// Resolución de `clock_monotonic` sin la capacidad `Clock`: 1 ms.
+pub const CLOCK_COARSE_NS: u64 = 1_000_000;
 
 /// Bytes como máximo por llamada a `random`.
 pub const MAX_RANDOM: usize = 256;

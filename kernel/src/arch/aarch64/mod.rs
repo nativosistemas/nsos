@@ -16,7 +16,7 @@ pub mod trap;
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub use trap::{initial_frame, TrapFrame, FAULT_EXEC, FAULT_PAGE};
+pub use trap::{initial_frame, TrapFrame, FAULT_EXEC, FAULT_PAGE, FAULT_TIMER};
 
 // Punto de entrada (ver `ENTRY` en el linker script): el kernel corre con
 // `SP_EL1` (`SPSel` = 1) sobre la pila que dejó Limine.
@@ -39,7 +39,9 @@ pub fn init_cpu() {
     trap::init();
     // SAFETY: CPACR_EL1.FPEN = 0 hace que cualquier instrucción FP/SIMD
     // falle (nadie las usa); CNTKCTL_EL1 = 0 impide que EL0 lea o programe
-    // los timers (una cell no puede frenar el del scheduler).
+    // los timers (una cell no puede frenar el del scheduler) y que lea el
+    // contador: medir tiempos finos pide la capacidad `Clock`
+    // (`docs/amenazas.md`, punto 1).
     unsafe {
         asm!(
             "msr cpacr_el1, xzr",

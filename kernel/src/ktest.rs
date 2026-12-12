@@ -39,10 +39,79 @@ const TESTS: &[Test] = &[
         cpu_reserve_moves,
     ),
     (
+        "cuotas: las listas de espera se cobran y se devuelven",
+        waitlist_charged,
+    ),
+    (
         "azar: números distintos, o ninguno sin fuentes",
         random_numbers,
     ),
 ];
+
+/// Cada registro en una lista de espera le cobra `WAITER_KMEM` a la memoria
+/// del kernel de quien espera, una sola vez por hilo y por lista; se le
+/// devuelve al despertar, al morir el objeto o, si la cell ya murió, a su
+/// supervisor. Sin lugar en la cuota, el registro no entra. Y lo que ocupa
+/// la lista en el heap no pasa de lo cobrado.
+fn waitlist_charged() -> Result<(), &'static str> {
+    use crate::waitlist::{WaitList, WAITER_KMEM};
+    use nsos_abi::Error;
+    let root = crate::quota::root();
+    let before = root.kmem_avail();
+    // Una cuota de un marco: 512 bytes de memoria del kernel.
+    let a = root.split(1, 0).map_err(|_| "split")?;
+    let fits = a.kmem_avail() / WAITER_KMEM;
+    check(fits >= 1, "no entra ni un registro en un marco de cuota")?;
+    let mut l = WaitList::new();
+    for t in 0..fits {
+        l.add(1000 + t, Some(a.clone())).map_err(|_| "no entró")?;
+    }
+    check(
+        a.kmem_avail() == 512 - fits * WAITER_KMEM,
+        "no cobró cada registro",
+    )?;
+    l.add(1000, Some(a.clone())).map_err(|_| "repetido")?;
+    check(
+        a.kmem_avail() == 512 - fits * WAITER_KMEM && l.len() == fits as usize,
+        "un hilo ya anotado se cobró o se anotó dos veces",
+    )?;
+    check(
+        l.add(1000 + fits, Some(a.clone())) == Err(Error::NoMemory) && l.len() == fits as usize,
+        "se pasó de la cuota",
+    )?;
+    let ws = l.take();
+    check(
+        a.kmem_avail() == 512 - fits * WAITER_KMEM,
+        "devolvió antes de soltar",
+    )?;
+    drop(ws);
+    check(a.kmem_avail() == 512, "despertar no devolvió")?;
+    // Un registro que queda en el objeto después de que la cell murió se
+    // le devuelve al supervisor cuando el objeto muere.
+    let mut l = WaitList::new();
+    l.add(7, Some(a.clone())).map_err(|_| "no entró")?;
+    a.close();
+    check(
+        root.kmem_avail() == before - WAITER_KMEM,
+        "el supervisor no heredó el registro",
+    )?;
+    drop(l);
+    check(root.kmem_avail() == before, "morir el objeto no devolvió")?;
+    // El heap: con muchos registros, lo reservado (capacidad del `Vec`) no
+    // pasa de lo cobrado. Con la cuenta raíz.
+    let mut l = WaitList::new();
+    let n = 1000u64;
+    for t in 0..n {
+        l.add(t, Some(root.clone())).map_err(|_| "no entró")?;
+        check(
+            (l.capacity() * core::mem::size_of::<crate::waitlist::Waiter>()) as u64
+                <= (t + 1) * WAITER_KMEM,
+            "la lista ocupa más de lo cobrado",
+        )?;
+    }
+    drop(l);
+    check(root.kmem_avail() == before, "no volvió todo")
+}
 
 /// Con fuentes, el generador está instanciado y dos pedidos dan bytes
 /// distintos; con `sin-azar`, no está instanciado y no da nada (ni toca la
@@ -520,8 +589,13 @@ fn ipc_reachable_kept() -> Result<(), &'static str> {
 /// aislamiento y termina por fallo de página. El kernel debe seguir vivo.
 /// Modo benchmark: arranca solo la cell `bench` y espera que termine con 0.
 pub fn run_bench() -> bool {
-    let caps =
-        (|| Ok::<_, &'static str>(alloc::vec![crate::image("pong")?, crate::image("fragil")?]))();
+    let caps = (|| {
+        Ok::<_, &'static str>(alloc::vec![
+            crate::image("pong")?,
+            crate::image("fragil")?,
+            crate::cell::clock_cap(),
+        ])
+    })();
     let (Some(bench), Ok(caps)) = (crate::module("bench"), caps) else {
         kprintln!("bench: faltan módulos");
         return false;
@@ -852,6 +926,19 @@ pub fn run_cells() -> bool {
                 vector: crate::arch::FAULT_EXEC,
                 rip: 0x5a00_0000,
                 addr: 0x5a00_0000,
+            })
+        ),
+    );
+    // Si el kernel dejara leer el contador de la CPU desde una cell, `reloj`
+    // terminaría con 3 (y cualquier cell tendría el reloj fino).
+    check(
+        "reloj: fino solo con la capacidad, y fallo al leer el contador",
+        matches!(
+            status("reloj"),
+            Some(Faulted {
+                vector: crate::arch::FAULT_TIMER,
+                addr: 0,
+                ..
             })
         ),
     );

@@ -33,6 +33,9 @@ pub unsafe fn enter_cell(kernel: u64, user: u64) {
 pub const FAULT_PAGE: u64 = 14;
 /// Código de excepción de ejecutar una página sin permiso (NX): también #PF.
 pub const FAULT_EXEC: u64 = 14;
+/// Código de excepción de leer el contador de la CPU (`rdtsc`) desde una
+/// cell: #GP, por CR4.TSD.
+pub const FAULT_TIMER: u64 = 13;
 
 /// Dispositivos que hay que mapear después de `mm::init`: el IOAPIC (COM1
 /// es un puerto de E/S y el APIC local lo mapea `time::init`).

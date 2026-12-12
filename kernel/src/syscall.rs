@@ -50,7 +50,7 @@ fn dispatch(s: Syscall, cell: &Arc<Cell>, a: [u64; 4]) -> SysResult<u64> {
             crate::arch::yield_now();
             Ok(0)
         }
-        Syscall::ClockMonotonic => Ok(crate::arch::time::now_ns()),
+        Syscall::ClockMonotonic => clock(cell, a0),
         Syscall::Random => random(cell, a0, a1),
         Syscall::CapDup => {
             let mask = Rights::from_bits(a1 as u32).ok_or(Error::InvalidArgs)?;
@@ -103,6 +103,22 @@ fn dispatch(s: Syscall, cell: &Arc<Cell>, a: [u64; 4]) -> SysResult<u64> {
         Syscall::IoPortRead => ioport(cell, h(a0), a1, a2, None),
         Syscall::IoPortWrite => ioport(cell, h(a0), a1, a2, Some(a3)),
         _ => Err(Error::Unsupported),
+    }
+}
+
+/// `clock_monotonic(h)`: con `h` = 0, el tiempo redondeado al grano grueso
+/// (`kcore::clock`); con una capacidad `Clock` con `READ`, en nanosegundos.
+/// Un handle que no es eso es un error y no el valor grueso: así una cell
+/// que cree tener el reloj fino se entera de que no lo tiene.
+fn clock(cell: &Cell, h: u64) -> SysResult<u64> {
+    if h == 0 {
+        return Ok(nsos_kcore::clock::coarse(crate::arch::time::now_ns()));
+    }
+    let h = u32::try_from(h).map_err(|_| Error::InvalidArgs)?;
+    let cs = cell.cspace.lock();
+    match cs.get_with(CapHandle(h), Rights::READ)?.object {
+        KObject::Clock => Ok(crate::arch::time::now_ns()),
+        _ => Err(Error::WrongType),
     }
 }
 
@@ -292,7 +308,7 @@ fn cell_status(cell: &Cell, h: CapHandle, out: u64, fl: u64) -> SysResult<u64> {
     let wait = fl & flags::NONBLOCK == 0;
     let target = target_cell(cell, h, if wait { Rights::WAIT } else { Rights::NONE })?;
     let st = loop {
-        match target.exit_status(wait) {
+        match target.exit_status(wait)? {
             Some(st) => break Some(st),
             None if wait => sleep(cell)?,
             None => break None,
@@ -635,12 +651,13 @@ enum Watched {
 impl Watched {
     /// Paso `scan` del modelo (`verification/lean/Nsos/Wait.lean`): señales
     /// activas y, si `register`, el hilo queda anotado en las pedidas.
-    fn watch(&self, wanted: u32, register: bool) -> u32 {
-        match self {
-            Watched::Channel(e) => e.watch(wanted, register),
-            Watched::Cell(c) => nsos_kcore::wait::cell_signals(c.watch_exit(register)),
-            Watched::Irq(i) => nsos_kcore::wait::irq_signals(i.watch(register)),
-        }
+    /// `NoMemory` si no le alcanza para pagar un registro (`waitlist`).
+    fn watch(&self, wanted: u32, register: bool) -> SysResult<u32> {
+        Ok(match self {
+            Watched::Channel(e) => e.watch(wanted, register)?,
+            Watched::Cell(c) => nsos_kcore::wait::cell_signals(c.watch_exit(register)?),
+            Watched::Irq(i) => nsos_kcore::wait::irq_signals(i.watch(register)?),
+        })
     }
 }
 
@@ -697,11 +714,26 @@ fn wait(cell: &Cell, uptr: u64, n: u64, timeout: u64) -> SysResult<u64> {
             sched::block_current(); // start
         }
         let mut ready = 0;
+        let mut failed = None;
         for (it, x) in items.iter_mut().zip(&watched) {
-            it.observed = x.watch(it.wanted, block); // scan
+            match x.watch(it.wanted, block) {
+                Ok(o) => it.observed = o, // scan
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
             if w::ready(it) {
                 ready += 1;
             }
+        }
+        if let Some(e) = failed {
+            // `fail`: sin plata para un registro, vuelve sin dormir (dormir
+            // sin estar anotado perdería el despertar).
+            if block {
+                sched::wake(sched::current());
+            }
+            break Err(e);
         }
         if ready > 0 || w::expired(deadline, crate::arch::time::now_ns()) {
             if block {

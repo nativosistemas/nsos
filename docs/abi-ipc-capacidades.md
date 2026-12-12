@@ -32,6 +32,7 @@ Si ambos divergen, es un bug.
 | `Irq` (4) | Línea de interrupción para un driver | `CONTROL` |
 | `IoPorts` (5) | Rango de puertos x86 para un driver | `READ WRITE` |
 | `Image` (6) | Ejecutable ELF ya validado | `EXEC` |
+| `Clock` (7) | El reloj fino (lo crea solo el kernel al arrancar) | `READ` (leer `clock_monotonic` en nanosegundos) |
 
 Todos admiten además `GRANT`, `DUPLICATE` y `WAIT`.
 
@@ -112,7 +113,13 @@ implementación (hito 7): `debug_log`, `yield`, `exit`, `clock_monotonic`,
 (contratos, etapa 5) `channel_contract`, y `channel_create` toma el contrato
 como segundo argumento; los dos cambios son compatibles con lo anterior.
 Y `random` (números al azar del generador del kernel; `Unsupported` si el
-kernel no juntó entropía suficiente). Resumen:
+kernel no juntó entropía suficiente). `clock_monotonic(h)` toma un handle
+(compatible con lo anterior: las cells pasaban 0): con 0 da el tiempo
+redondeado hacia abajo a un múltiplo de `CLOCK_COARSE_NS` (1 ms); con una
+capacidad `Clock` con `READ`, en nanosegundos; con cualquier otro handle,
+`BadHandle`, `WrongType` o `AccessDenied` (nunca el valor fino). Medir
+tiempos finos es la base de los canales laterales
+([amenazas.md](amenazas.md), punto 1). Resumen:
 
 | Rango | Subsistema | Llamadas |
 |---|---|---|

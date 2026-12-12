@@ -320,6 +320,22 @@ pub fn cancel_wake_at() {
     s.timers.retain(|&(_, t)| t != cur);
 }
 
+/// El hilo actual y la cuenta de su cell (`None` si es un hilo del kernel),
+/// en una sola toma del lock: es lo que paga un registro en una lista de
+/// espera (`waitlist`).
+pub fn current_and_account() -> (ThreadId, Option<Arc<crate::quota::Account>>) {
+    let mut g = SCHED.lock();
+    let Some(s) = g.as_mut() else {
+        return (0, None);
+    };
+    let cur = s.current;
+    let account = s
+        .find(cur)
+        .and_then(|t| t.cell.as_ref())
+        .map(|c| c.account.clone());
+    (cur, account)
+}
+
 /// Cell del hilo actual.
 pub fn current_cell() -> Option<Arc<Cell>> {
     let mut g = SCHED.lock();

@@ -205,6 +205,14 @@ Para que el verificador termine, el código evita realocaciones de `Vec` en
 los caminos verificados (capacidad reservada de antemano) y usa bucles
 simples. Si una prueba se queda sin memoria, ese es el primer lugar a mirar.
 
+Tampoco termina con divisiones o restos de 64 bits por una constante que no
+es potencia de 2: con `kcore::clock::coarse` (el reloj sin la capacidad
+`Clock`, `t − t mod 10⁶`) una sola prueba pasó la hora y media de la CI, y
+reescribirla con el recíproco en punto fijo tampoco alcanzó. Sus
+propiedades las demuestra Lean (`Nsos/Clock.lean`) para cualquier natural, y
+los tests de `clock.rs` las comprueban sobre `u64` con 200 000 valores
+repartidos y los bordes.
+
 ## Uso
 
 ```sh

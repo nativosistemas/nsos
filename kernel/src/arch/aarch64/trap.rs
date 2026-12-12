@@ -56,6 +56,7 @@ const SPSR_PAN: u64 = 1 << 22;
 /// Clases de excepción (`ESR_EL1.EC`).
 mod ec {
     pub const SVC64: u64 = 0x15;
+    pub const SYS64: u64 = 0x18;
     pub const IABT_LOWER: u64 = 0x20;
     pub const IABT_SAME: u64 = 0x21;
     pub const DABT_LOWER: u64 = 0x24;
@@ -70,6 +71,11 @@ pub const FAULT_PAGE: u64 = ec::DABT_LOWER;
 /// Código de excepción de ejecutar una página sin permiso (UXN) desde EL0:
 /// instruction abort.
 pub const FAULT_EXEC: u64 = ec::IABT_LOWER;
+
+/// Código de excepción de leer el contador del timer (`mrs cntvct_el0`)
+/// desde EL0: acceso a un registro de sistema prohibido, por
+/// `CNTKCTL_EL1` = 0.
+pub const FAULT_TIMER: u64 = ec::SYS64;
 
 fn pan_bit() -> u64 {
     if super::paging::pan_enabled() {
