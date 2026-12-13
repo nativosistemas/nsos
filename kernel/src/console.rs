@@ -27,6 +27,9 @@ const RING_SIZE: usize = 64 * 1024;
 /// apagadas): unos 1,4 ms a 115200 baudios en hardware real.
 const CHUNK: usize = 16;
 
+/// Bytes que escribe el hilo de la consola sin volver al lock grande de SMP.
+const BATCH: usize = 512;
+
 struct Console {
     ring: ByteRing<RING_SIZE>,
     /// El hilo de la consola está dormido esperando texto.
@@ -41,18 +44,28 @@ static RING: IrqSpinLock<Console> = IrqSpinLock::new(Console {
     waiters: Vec::new(),
 });
 
-/// Bytes escritos en el UART desde el arranque (para comprobar que
-/// `debug_log` no escribe ninguno).
-static UART_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes escritos en el UART desde el arranque, por núcleo (para comprobar
+/// que `debug_log` no escribe ninguno: el hilo de la consola puede estar
+/// escribiendo en otro núcleo al mismo tiempo).
+static UART_BYTES: [AtomicU64; crate::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 
-/// Bytes escritos en el UART desde el arranque.
-pub fn uart_bytes() -> u64 {
-    UART_BYTES.load(Ordering::Relaxed)
+/// Bytes escritos en el UART desde el arranque por este núcleo. Quien
+/// compara dos lecturas tiene que seguir en el mismo núcleo entre ellas.
+pub fn uart_bytes_here() -> u64 {
+    UART_BYTES[here()].load(Ordering::Relaxed)
 }
 
-/// Escribe en el UART y lo cuenta.
+/// El núcleo actual. Acotado: en ARM64 se escribe antes de anotar el índice
+/// del núcleo de arranque (`init_cpu`), cuando el registro no dice nada.
+fn here() -> usize {
+    crate::arch::cpu_index().min(crate::smp::MAX_CPUS - 1)
+}
+
+/// Escribe en el UART y lo cuenta. Corre con `SERIAL` tomado, es decir,
+/// con las interrupciones apagadas: no cambia de núcleo a la mitad.
 fn uart_write(s: &mut Serial, bytes: &[u8]) {
-    UART_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    UART_BYTES[here()].fetch_add(bytes.len() as u64, Ordering::Relaxed);
     s.write_bytes(bytes);
 }
 
@@ -95,7 +108,28 @@ fn drain_forever() {
             crate::arch::yield_now();
             continue;
         }
-        uart_write(&mut SERIAL.lock(), &buf[..n]);
+        // El UART es lento (en una VM, cada byte es una salida al
+        // hipervisor): sin el lock grande, las cells de los demás núcleos
+        // siguen entrando al kernel mientras tanto. `SERIAL` y `RING` tienen
+        // su lock. Sigue sacando pedazos sin volver al lock grande (hasta
+        // `BATCH` bytes): de a uno, con las cells de los otros núcleos
+        // entrando seguido al kernel, la consola se atrasaba (en KVM, una
+        // prueba del almacén vio el log 142 versiones detrás del disco).
+        crate::smp::unlocked(|| {
+            let mut n = n;
+            let mut total = 0;
+            loop {
+                uart_write(&mut SERIAL.lock(), &buf[..n]);
+                total += n;
+                if total >= BATCH {
+                    break;
+                }
+                n = RING.lock().ring.pop_into(&mut buf);
+                if n == 0 {
+                    break;
+                }
+            }
+        });
         for t in waiters {
             sched::wake(t);
         }

@@ -3,7 +3,8 @@
 use crate::arch::cpu;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::panic::Location;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Spinlock simple: no deshabilita interrupciones. Sirve solo para datos que
 /// ningún handler de interrupción toca; si no, usar [`IrqSpinLock`].
@@ -93,16 +94,25 @@ impl<T> IrqSpinLock<T> {
     }
 
     /// Adquiere el lock con interrupciones deshabilitadas.
+    #[track_caller]
     pub fn lock(&self) -> IrqSpinGuard<'_, T> {
         let was_enabled = cpu::interrupts_enabled();
         cpu::disable_interrupts();
+        let since = if was_enabled {
+            crate::arch::time::counter()
+        } else {
+            0
+        };
         IrqSpinGuard {
             guard: Some(self.inner.lock()),
             was_enabled,
+            since,
+            at: Location::caller(),
         }
     }
 
     /// Intenta adquirir el lock sin girar.
+    #[track_caller]
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
         let was_enabled = cpu::interrupts_enabled();
         cpu::disable_interrupts();
@@ -110,6 +120,8 @@ impl<T> IrqSpinLock<T> {
             Some(g) => Some(IrqSpinGuard {
                 guard: Some(g),
                 was_enabled,
+                since: 0,
+                at: Location::caller(),
             }),
             None => {
                 if was_enabled {
@@ -125,6 +137,31 @@ impl<T> IrqSpinLock<T> {
 pub struct IrqSpinGuard<'a, T> {
     guard: Option<SpinGuard<'a, T>>,
     was_enabled: bool,
+    /// Cuándo se apagaron las interrupciones (0: ya estaban apagadas o no
+    /// se mide), para [`max_irq_off`].
+    since: u64,
+    at: &'static Location<'static>,
+}
+
+/// El tramo más largo con las interrupciones apagadas por un
+/// `IrqSpinLock` (esperando el lock y teniéndolo), desde
+/// [`reset_irq_off`], y dónde se tomó. Mide el lock grande de SMP.
+static MAX_IRQ_OFF: AtomicU64 = AtomicU64::new(0);
+static MAX_IRQ_OFF_AT: SpinLock<Option<&'static Location<'static>>> = SpinLock::new(None);
+
+/// Pone en cero la medición de [`max_irq_off`].
+pub fn reset_irq_off() {
+    MAX_IRQ_OFF.store(0, Ordering::Relaxed);
+    *MAX_IRQ_OFF_AT.lock() = None;
+}
+
+/// `(ns, lugar)` del tramo más largo con las interrupciones apagadas por un
+/// `IrqSpinLock`.
+pub fn max_irq_off() -> (u64, Option<&'static Location<'static>>) {
+    (
+        crate::arch::time::counter_ns(MAX_IRQ_OFF.load(Ordering::Relaxed)),
+        *MAX_IRQ_OFF_AT.lock(),
+    )
 }
 
 impl<T> Deref for IrqSpinGuard<'_, T> {
@@ -143,6 +180,12 @@ impl<T> DerefMut for IrqSpinGuard<'_, T> {
 impl<T> Drop for IrqSpinGuard<'_, T> {
     fn drop(&mut self) {
         drop(self.guard.take());
+        if self.since != 0 {
+            let c = crate::arch::time::counter().saturating_sub(self.since);
+            if c > MAX_IRQ_OFF.fetch_max(c, Ordering::Relaxed) {
+                *MAX_IRQ_OFF_AT.lock() = Some(self.at);
+            }
+        }
         if self.was_enabled {
             cpu::enable_interrupts();
         }

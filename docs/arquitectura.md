@@ -74,8 +74,8 @@ herramienta de productividad.
 6. **Interrupciones**: PIC deshabilitado, APIC local con timer periódico
    calibrado con el PIT.
 7. **Scheduler**: el contexto de arranque pasa a ser el hilo idle; se
-   habilitan interrupciones e imprime `nsos: arranque OK` con el tiempo de
-   arranque medido con el TSC.
+   arrancan los demás núcleos (`smp`), se habilitan interrupciones e
+   imprime `nsos: arranque OK` con el tiempo de arranque medido con el TSC.
 8. Con `test-exit` corre `ktest` y sale de QEMU por `isa-debug-exit`.
 
 ## Mapa de memoria virtual
@@ -95,6 +95,12 @@ frame desde el cual continuar. Si el timer decide cambiar de hilo, devuelve
 el frame guardado del otro hilo y el stub lo restaura con `iretq`. No hay
 otra rutina de *context switch*: un hilo nuevo es una pila con un frame
 fabricado que apunta a su función.
+
+Con varios núcleos, el stub toma el **lock grande** (`smp::enter`) antes
+que nada, y la salida hacia una cell lo suelta recién en la pila del hilo
+elegido (`nsos_smp_leave`); el hilo *idle* lo suelta mientras el núcleo
+espera. El kernel corre así en un núcleo a la vez y las cells, en paralelo
+(ver `kernel/src/smp.rs` y `verification/lean/Nsos/Smp.lean`).
 
 ## Cells en anillo 3
 
@@ -237,6 +243,7 @@ kernel/            microkernel (x86_64-unknown-none)
   src/boot/        protocolo Limine
   src/mm/          marcos físicos, tablas de páginas del kernel, heap
   src/sched.rs     scheduler (hilos de kernel y de cells, bloqueo)
+  src/smp.rs       varios núcleos: arranque y lock grande
   src/cell.rs      cells, objetos del kernel y canales
   src/syscall.rs   implementación de las syscalls
   src/usercopy.rs  copias seguras kernel↔cell

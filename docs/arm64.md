@@ -160,4 +160,4 @@ del firmware) está en [raspberry-pi.md](raspberry-pi.md).
   el kernel lo avisa al arrancar y el DMA queda sin restricciones, como en
   una máquina x86_64 sin IOMMU.
 * **Pendiente también**: el controlador PCIe de la Pi, lector de FAT32
-  para la SD, SMP. El RNG200 de la Pi 4 está sin probar en la placa.
+  para la SD. El RNG200 de la Pi 4 está sin probar en la placa.

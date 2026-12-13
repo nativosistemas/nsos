@@ -23,6 +23,7 @@ mod pci;
 mod quota;
 mod random;
 mod sched;
+mod smp;
 mod sync;
 mod syscall;
 mod terminal;
@@ -140,6 +141,8 @@ extern "C" fn kmain() -> ! {
     sched::init();
     // Desde acá la consola escribe por el búfer y su hilo (`console`).
     console::start();
+    // Los demás núcleos (`nosmp`: solo este).
+    smp::start(!has_flag("nosmp"));
     cpu::enable_interrupts();
 
     let boot_us = arch::time::counter_ns(arch::time::counter() - t_start) / 1000;
@@ -229,7 +232,7 @@ extern "C" fn kmain() -> ! {
         // Lo último que escribió la consola, antes de apagar.
         let t0 = arch::time::now_ns();
         while !terminal::done() && arch::time::now_ns() - t0 < 1_000_000_000 {
-            cpu::wait_for_interrupt();
+            crate::smp::idle();
         }
         let ok = cell::EXITS
             .lock()
@@ -259,6 +262,11 @@ extern "C" fn kmain() -> ! {
             sched::handoffs(),
             arch::time::ticks()
         );
+        let mut line = alloc::string::String::from("sched: hilos del kernel:");
+        for (name, ns) in sched::kernel_times() {
+            line.push_str(&alloc::format!(" {} {} ms", name, ns / 1_000_000));
+        }
+        kprintln!("{}", line);
         arch::qemu_exit(if ok {
             arch::QemuExit::Success
         } else {
@@ -280,7 +288,7 @@ extern "C" fn kmain() -> ! {
 
     // Este contexto es ahora el hilo idle.
     loop {
-        cpu::wait_for_interrupt();
+        crate::smp::idle();
     }
 }
 
