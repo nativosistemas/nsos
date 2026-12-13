@@ -121,19 +121,41 @@ pub struct MemObj {
 impl MemObj {
     /// Reserva `pages` marcos contiguos y los cobra a `account`.
     pub fn new(pages: usize, account: Arc<Account>) -> Option<Arc<MemObj>> {
+        Self::new_with(pages, account, false)
+    }
+
+    /// Como [`new`](Self::new), pero busca y pone a cero los marcos sin el
+    /// lock grande (`smp::unlocked`): con 256 marcos, en un ARM64 emulado,
+    /// llegaba a 185 ms en que ningún otro núcleo entraba al kernel. Solo
+    /// sin otros locks tomados (desde una syscall).
+    pub fn new_unlocked(pages: usize, account: Arc<Account>) -> Option<Arc<MemObj>> {
+        Self::new_with(pages, account, true)
+    }
+
+    fn new_with(pages: usize, account: Arc<Account>, unlocked: bool) -> Option<Arc<MemObj>> {
         account.charge_kmem(MEMOBJ_KMEM).ok()?;
         if account.charge(pages as u64).is_err() {
             account.refund_kmem(MEMOBJ_KMEM);
             return None;
         }
-        let Some(phys) = pmm::alloc_contiguous(pages, 1) else {
+        // Solo toca el allocador (con su lock) y marcos recién reservados.
+        let alloc = || {
+            let phys = pmm::alloc_contiguous(pages, 1)?;
+            // SAFETY: marcos recién reservados, nuestros, en el HHDM.
+            unsafe {
+                core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, pages * PAGE_SIZE as usize)
+            };
+            Some(phys)
+        };
+        let phys = if unlocked {
+            crate::smp::unlocked(alloc)
+        } else {
+            alloc()
+        };
+        let Some(phys) = phys else {
             account.refund(pages as u64);
             account.refund_kmem(MEMOBJ_KMEM);
             return None;
-        };
-        // SAFETY: marcos recién reservados, nuestros, en el HHDM.
-        unsafe {
-            core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, pages * PAGE_SIZE as usize)
         };
         Some(Arc::new(MemObj {
             phys,

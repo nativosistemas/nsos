@@ -781,10 +781,13 @@ Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
   volver a una cell, **después** de pasar a la pila del hilo elegido, o en
   el hilo *idle* antes de detener el núcleo. Así siguen valiendo todas las
   invariantes de un núcleo (estructuras sin lock propio, interrupciones
-  apagadas como exclusión). La excepción es el hilo de la consola: escribe en
-  el UART sin el lock (`smp::unlocked`), porque el UART es lento y, con el
-  lock tomado, frenaba las syscalls de las cells de los otros núcleos (la
-  prueba de `puntual` en KVM y en ARM64 lo mostró). Y un núcleo que vuelve
+  apagadas como exclusión). Las excepciones son trabajo lento que solo toca
+  datos con lock propio, y lo hace sin el lock (`smp::unlocked`): el hilo de
+  la consola al escribir en el UART, y `mem_create` al buscar y poner a cero
+  los marcos. Con el lock tomado frenaban las syscalls de las cells de los
+  otros núcleos: la prueba de `puntual` lo mostró en KVM (el UART) y en
+  ARM64 emulado (ktest midió `mem_create` de 1 MiB de hasta 185 ms, y 213 de
+  más de 10 ms). Y un núcleo que vuelve
   a un hilo del kernel le cede el lock a otro que lo espera
   (`nsos_smp_yield`): si no, uno que corría hilos del kernel seguidos no lo
   soltaba nunca (la CI midió esperas de 261 ms). Modelo antes del código: `Smp.lean`

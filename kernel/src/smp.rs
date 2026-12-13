@@ -7,7 +7,7 @@
 //!
 //! El kernel en sí corre en un núcleo a la vez: el **lock grande**
 //! ([`enter`]) se toma al entrar al kernel (toda interrupción, excepción o
-//! syscall) y se suelta solo en dos lugares, siempre sobre la pila del hilo
+//! syscall) y se suelta solo en estos lugares, siempre sobre la pila del hilo
 //! actual del núcleo:
 //!
 //! * al volver a una cell, en la ruta de salida de cada arquitectura,
@@ -17,9 +17,10 @@
 //!   vuelve a pedir ([`nsos_smp_yield`]). Sin esto, un núcleo que corre
 //!   hilos del kernel uno tras otro no lo soltaba nunca, y el otro quedaba
 //!   esperando con su hilo (en la CI, hasta 261 ms);
-//! * en un hilo del kernel, durante un trabajo lento que solo toca datos con
-//!   lock propio ([`unlocked`]; hoy, el hilo de la consola mientras escribe
-//!   en el UART).
+//! * en un hilo (del kernel o en una syscall), durante un trabajo lento que
+//!   solo toca datos con lock propio ([`unlocked`]; hoy, el hilo de la
+//!   consola mientras escribe en el UART, y `mem_create` mientras busca y
+//!   pone a cero los marcos).
 //!
 //! Así, con el lock, el kernel es monoprocesador: las invariantes de un solo
 //! núcleo (las estructuras sin lock propio, las interrupciones apagadas como
@@ -266,7 +267,9 @@ fn release(site: Site) {
     BKL.serving.fetch_add(1, Ordering::Release);
 }
 
-/// Corre `f` sin el lock grande, desde un hilo del kernel. Es para trabajo
+/// Corre `f` sin el lock grande, desde un hilo del kernel o desde una
+/// syscall, sin otros locks tomados (si no, otro núcleo con el lock grande
+/// podría esperar uno de ellos mientras este espera el grande). Es para trabajo
 /// lento que solo toca datos con lock propio (un `SpinLock` o
 /// `IrqSpinLock`, nunca las interrupciones apagadas como exclusión): sin
 /// esto, el núcleo que lo hace frena toda entrada al kernel de los demás

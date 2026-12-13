@@ -364,7 +364,7 @@ fn mem_create(cell: &Cell, size: u64, fl: u64) -> SysResult<u64> {
         return Err(Error::InvalidArgs);
     }
     let pages = size.div_ceil(crate::arch::paging::PAGE_SIZE) as usize;
-    let obj = cell::MemObj::new(pages, cell.account.clone()).ok_or(Error::NoMemory)?;
+    let obj = cell::MemObj::new_unlocked(pages, cell.account.clone()).ok_or(Error::NoMemory)?;
     let h = cell.cspace.lock().insert(Cap {
         object: KObject::Memory(obj),
         rights: cell::MEM_RIGHTS,
