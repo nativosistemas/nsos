@@ -36,7 +36,17 @@ pub fn handle(f: &mut TrapFrame) {
             drop(cell);
             sched::exit();
         }
-        Some(s) => dispatch(s, &cell, args),
+        Some(s) => {
+            // Medición del lock grande (`smp::max_syscall`): cuánto tarda
+            // cada syscall, si no cedió la CPU en el medio.
+            let t0 = crate::arch::time::now_ns();
+            let sw = sched::switches();
+            let r = dispatch(s, &cell, args);
+            if sched::switches() == sw {
+                crate::smp::note_syscall(s as u64, crate::arch::time::now_ns().saturating_sub(t0));
+            }
+            r
+        }
     };
     f.set_syscall_ret(encode_ret(r) as u64);
 }

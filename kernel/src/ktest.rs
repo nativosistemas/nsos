@@ -925,10 +925,14 @@ pub fn run_cells() -> bool {
             line.push_str(&alloc::format!(" {} {}", crate::smp::SITES[i], n));
         }
         let (irq, sched) = crate::smp::max_irq_sched();
+        let (nr, ns, slow) = crate::smp::max_syscall();
         line.push_str(&alloc::format!(
-            "; interrupción más lenta {} µs, scheduler más lento {} µs):",
+            "; interrupción más lenta {} µs, scheduler más lento {} µs, syscall más lenta {:?} {} µs, {} de más de 10 ms):",
             irq / 1000,
-            sched / 1000
+            sched / 1000,
+            nsos_abi::Syscall::from_raw(nr),
+            ns / 1000,
+            slow
         ));
         for c in 0..crate::smp::online() {
             let (ticks, wait, max_wait) = crate::smp::cpu_stats(c);

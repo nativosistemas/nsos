@@ -138,6 +138,32 @@ pub fn note_sched(ns: u64) {
     MAX_SCHED_NS.fetch_max(ns, Ordering::Relaxed);
 }
 
+/// La syscall más lenta sin cambio de contexto (número y ns) y cuántas
+/// pasaron de 10 ms.
+static MAX_SYSCALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static LONG_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Anota cuánto tardó la syscall `nr` (sin ceder la CPU en el medio).
+pub fn note_syscall(nr: u64, ns: u64) {
+    if ns > LONG_HOLD_NS {
+        LONG_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    // Con el lock grande tomado: nadie más escribe el par.
+    if ns > MAX_SYSCALL[1].load(Ordering::Relaxed) {
+        MAX_SYSCALL[0].store(nr, Ordering::Relaxed);
+        MAX_SYSCALL[1].store(ns, Ordering::Relaxed);
+    }
+}
+
+/// `(número de la syscall más lenta, sus ns, syscalls de más de 10 ms)`.
+pub fn max_syscall() -> (u64, u64, u64) {
+    (
+        MAX_SYSCALL[0].load(Ordering::Relaxed),
+        MAX_SYSCALL[1].load(Ordering::Relaxed),
+        LONG_SYSCALLS.load(Ordering::Relaxed),
+    )
+}
+
 /// `(interrupción más lenta, scheduler más lento)`, en ns.
 pub fn max_irq_sched() -> (u64, u64) {
     (
@@ -165,6 +191,9 @@ pub fn reset_stats() {
     }
     MAX_HOLD_NS.store(0, Ordering::Relaxed);
     MAX_IRQ_NS.store(0, Ordering::Relaxed);
+    MAX_SYSCALL[0].store(0, Ordering::Relaxed);
+    MAX_SYSCALL[1].store(0, Ordering::Relaxed);
+    LONG_SYSCALLS.store(0, Ordering::Relaxed);
     MAX_SCHED_NS.store(0, Ordering::Relaxed);
     for l in &LONG_HOLDS {
         l.store(0, Ordering::Relaxed);
