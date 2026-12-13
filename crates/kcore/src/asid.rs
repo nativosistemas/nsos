@@ -274,15 +274,22 @@ mod proofs {
                     kani::assume(loaded[1 - c] != root);
                     let s = a[c].switch(root);
                     assert!(s.slot < SLOTS);
-                    for (tlb, flush) in [
-                        (&mut kernel[c][s.slot], s.flush_kernel),
-                        (&mut user[c][s.slot], s.flush_user),
-                    ] {
-                        if !flush {
-                            assert!(tlb.root == 0 || (tlb.root == root && tlb.fresh));
-                        }
-                        *tlb = Tlb { root, fresh: true };
+                    // Lo mismo que en `switch_is_safe`, sin recorrer un
+                    // arreglo de referencias `&mut` a las dos TLB: con
+                    // índices simbólicos en dos dimensiones, Kani 0.68
+                    // encontraba un contraejemplo que el código no tiene
+                    // (las 65536 secuencias de 4 pasos, corridas una por una,
+                    // cumplen la aserción).
+                    let k = kernel[c][s.slot];
+                    let u = user[c][s.slot];
+                    if !s.flush_kernel {
+                        assert!(k.root == 0 || (k.root == root && k.fresh));
                     }
+                    if !s.flush_user {
+                        assert!(u.root == 0 || (u.root == root && u.fresh));
+                    }
+                    kernel[c][s.slot] = Tlb { root, fresh: true };
+                    user[c][s.slot] = Tlb { root, fresh: true };
                     loaded[c] = root;
                 }
                 1 => {
