@@ -62,7 +62,6 @@ enum State {
 
 struct Thread {
     id: ThreadId,
-    #[allow(dead_code)]
     name: &'static str,
     /// `None` para el hilo de arranque (usa la pila de Limine).
     _stack: Option<Box<[u8]>>,
@@ -121,6 +120,9 @@ struct Scheduler {
     handoff: Option<(ThreadId, Option<ThreadId>)>,
     /// Veces que corrió el destino de un handoff.
     handoffs: u64,
+    /// Tiempo de CPU de cada hilo del kernel (menos los *idle*), por nombre:
+    /// con varios núcleos, lo corren con el lock grande.
+    kernel_ns: Vec<(&'static str, u64)>,
 }
 
 impl Scheduler {
@@ -173,6 +175,7 @@ pub fn init() {
         timers: Vec::new(),
         handoff: None,
         handoffs: 0,
+        kernel_ns: Vec::new(),
     });
 }
 
@@ -306,6 +309,16 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
         // Lo que corrió se le cobra a la reserva de su cell.
         if let Some(c) = &cur.cell {
             c.account.cpu_charge(ran, now);
+        }
+    }
+    if cur_id != idle {
+        let cur = s.find(cur_id).expect("hilo actual inexistente");
+        if cur.cell.is_none() {
+            let name = cur.name;
+            match s.kernel_ns.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, t)) => *t += ran,
+                None => s.kernel_ns.push((name, ran)),
+            }
         }
     }
     // Plazos vencidos: esos hilos vuelven a la cola.
@@ -537,6 +550,17 @@ pub fn spawn_daemon(name: &'static str, f: impl FnOnce() + Send + 'static) -> Th
         t.daemon = true;
     }
     id
+}
+
+/// Tiempo de CPU de los hilos del kernel por nombre, de mayor a menor.
+pub fn kernel_times() -> Vec<(&'static str, u64)> {
+    let mut v = SCHED
+        .lock()
+        .as_ref()
+        .map(|s| s.kernel_ns.clone())
+        .unwrap_or_default();
+    v.sort_by_key(|e| core::cmp::Reverse(e.1));
+    v
 }
 
 /// Cambios de contexto realizados.

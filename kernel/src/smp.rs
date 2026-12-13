@@ -39,7 +39,7 @@
 use crate::boot::limine;
 use crate::kprintln;
 use alloc::vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Núcleos que maneja el kernel como máximo (los demás quedan detenidos).
 pub const MAX_CPUS: usize = 8;
@@ -67,6 +67,25 @@ static BKL: Bkl = Bkl {
 /// Núcleos en marcha.
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 
+/// Medición del lock grande (para ktest y para ver dónde se nota): tiempo
+/// total esperado para tomarlo, la espera más larga y la tenencia más
+/// larga (desde que lo toma un núcleo hasta que lo suelta), en ns.
+static WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static MAX_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static MAX_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+/// Cuándo tomó el lock cada núcleo (0: no se mide, como el arranque).
+static HELD_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Lo medido del lock grande: `(espera total, espera más larga, tenencia
+/// más larga)` en ns.
+pub fn bkl_stats() -> (u64, u64, u64) {
+    (
+        WAIT_NS.load(Ordering::Relaxed),
+        MAX_WAIT_NS.load(Ordering::Relaxed),
+        MAX_HOLD_NS.load(Ordering::Relaxed),
+    )
+}
+
 /// Índice del núcleo actual (0 = el de arranque).
 pub fn cpu() -> usize {
     crate::arch::cpu_index()
@@ -85,15 +104,28 @@ pub fn enter() {
         return;
     }
     let ticket = BKL.next.fetch_add(1, Ordering::Relaxed);
-    while BKL.serving.load(Ordering::Acquire) != ticket {
-        core::hint::spin_loop();
+    if BKL.serving.load(Ordering::Acquire) != ticket {
+        let t0 = crate::arch::time::now_ns();
+        while BKL.serving.load(Ordering::Acquire) != ticket {
+            core::hint::spin_loop();
+        }
+        let w = crate::arch::time::now_ns().saturating_sub(t0);
+        WAIT_NS.fetch_add(w, Ordering::Relaxed);
+        MAX_WAIT_NS.fetch_max(w, Ordering::Relaxed);
     }
     BKL.owner.store(me, Ordering::Relaxed);
+    HELD_SINCE[me].store(crate::arch::time::now_ns(), Ordering::Relaxed);
 }
 
 /// Suelta el lock grande (lo tiene este núcleo).
 fn release() {
-    debug_assert_eq!(BKL.owner.load(Ordering::Relaxed), cpu());
+    let me = cpu();
+    debug_assert_eq!(BKL.owner.load(Ordering::Relaxed), me);
+    let since = HELD_SINCE[me].load(Ordering::Relaxed);
+    if since != 0 {
+        let h = crate::arch::time::now_ns().saturating_sub(since);
+        MAX_HOLD_NS.fetch_max(h, Ordering::Relaxed);
+    }
     BKL.owner.store(NONE, Ordering::Relaxed);
     BKL.serving.fetch_add(1, Ordering::Release);
 }
@@ -163,6 +195,9 @@ pub fn start(enabled: bool) {
         kprintln!("smp: {} núcleos, se usa uno (`nosmp`)", total);
         return;
     }
+    // Desde acá se mide cuánto tiene el lock cada núcleo (el arranque, que
+    // lo tuvo desde `kmain`, no cuenta).
+    HELD_SINCE[0].store(crate::arch::time::now_ns(), Ordering::Relaxed);
     let mut started = 0;
     for info in mp.secondaries().take(MAX_CPUS - 1) {
         let index = started + 1;

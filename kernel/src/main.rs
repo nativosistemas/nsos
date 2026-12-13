@@ -262,6 +262,20 @@ extern "C" fn kmain() -> ! {
             sched::handoffs(),
             arch::time::ticks()
         );
+        if smp::online() > 1 {
+            let (wait, max_wait, max_hold) = smp::bkl_stats();
+            kprintln!(
+                "smp: lock grande: {} ms de espera en total, espera máxima {} µs, tenencia máxima {} µs",
+                wait / 1_000_000,
+                max_wait / 1000,
+                max_hold / 1000
+            );
+        }
+        let mut line = alloc::string::String::from("sched: hilos del kernel:");
+        for (name, ns) in sched::kernel_times() {
+            line.push_str(&alloc::format!(" {} {} ms", name, ns / 1_000_000));
+        }
+        kprintln!("{}", line);
         arch::qemu_exit(if ok {
             arch::QemuExit::Success
         } else {
