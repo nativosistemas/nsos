@@ -746,23 +746,6 @@ pub fn run_migration(origin: bool) -> bool {
         return false;
     }
     sched::wait_all();
-    if crate::smp::online() > 1 {
-        let mut line = alloc::format!(
-            "ktest: lock grande con las cells (tenencia máxima {} µs):",
-            crate::smp::max_hold() / 1000
-        );
-        for c in 0..crate::smp::online() {
-            let (ticks, wait, max_wait) = crate::smp::cpu_stats(c);
-            line.push_str(&alloc::format!(
-                " núcleo {}: {} ticks, {} ms de espera (máx {} µs);",
-                c,
-                ticks,
-                wait / 1_000_000,
-                max_wait / 1000
-            ));
-        }
-        kprintln!("{}", line);
-    }
     let exits = crate::cell::EXITS.lock().clone();
     let mut ok = true;
     for name in cells {
@@ -928,6 +911,23 @@ pub fn run_cells() -> bool {
     if let Some(Err(e)) = *result.lock() {
         kprintln!("  FALLO: {}", e);
         return false;
+    }
+    if crate::smp::online() > 1 {
+        let mut line = alloc::format!(
+            "ktest: lock grande con las cells (tenencia máxima {} µs):",
+            crate::smp::max_hold() / 1000
+        );
+        for c in 0..crate::smp::online() {
+            let (ticks, wait, max_wait) = crate::smp::cpu_stats(c);
+            line.push_str(&alloc::format!(
+                " núcleo {}: {} ticks, {} ms de espera (máx {} µs);",
+                c,
+                ticks,
+                wait / 1_000_000,
+                max_wait / 1000
+            ));
+        }
+        kprintln!("{}", line);
     }
     let exits = crate::cell::EXITS.lock().clone();
     let status = |n: &str| exits.iter().find(|(name, _)| name == n).map(|(_, s)| *s);
