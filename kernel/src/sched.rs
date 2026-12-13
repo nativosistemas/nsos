@@ -292,6 +292,13 @@ pub fn exit() -> ! {
 /// Elige el próximo hilo. Se llama desde la ruta de interrupción con
 /// interrupciones deshabilitadas.
 pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
+    let t0 = crate::arch::time::now_ns();
+    let next = schedule_inner(frame);
+    crate::smp::note_sched(crate::arch::time::now_ns().saturating_sub(t0));
+    next
+}
+
+fn schedule_inner(frame: *mut TrapFrame) -> *mut TrapFrame {
     let mut g = SCHED.lock();
     let Some(s) = g.as_mut() else { return frame };
 

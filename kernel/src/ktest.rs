@@ -924,7 +924,12 @@ pub fn run_cells() -> bool {
         for (i, n) in long.iter().enumerate() {
             line.push_str(&alloc::format!(" {} {}", crate::smp::SITES[i], n));
         }
-        line.push_str("):");
+        let (irq, sched) = crate::smp::max_irq_sched();
+        line.push_str(&alloc::format!(
+            "; interrupción más lenta {} µs, scheduler más lento {} µs):",
+            irq / 1000,
+            sched / 1000
+        ));
         for c in 0..crate::smp::online() {
             let (ticks, wait, max_wait) = crate::smp::cpu_stats(c);
             line.push_str(&alloc::format!(

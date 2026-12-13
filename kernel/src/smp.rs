@@ -121,6 +121,31 @@ pub fn max_hold_where() -> (&'static str, &'static str) {
     )
 }
 
+/// Lo más que tardaron, desde [`reset_stats`], la atención de una
+/// interrupción (sin el scheduler) y el scheduler, en ns.
+static MAX_IRQ_NS: AtomicU64 = AtomicU64::new(0);
+static MAX_SCHED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Anota cuánto tardó la atención de una interrupción (sin el scheduler).
+/// Por ahora la mide solo ARM64.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn note_irq(ns: u64) {
+    MAX_IRQ_NS.fetch_max(ns, Ordering::Relaxed);
+}
+
+/// Anota cuánto tardó una pasada del scheduler.
+pub fn note_sched(ns: u64) {
+    MAX_SCHED_NS.fetch_max(ns, Ordering::Relaxed);
+}
+
+/// `(interrupción más lenta, scheduler más lento)`, en ns.
+pub fn max_irq_sched() -> (u64, u64) {
+    (
+        MAX_IRQ_NS.load(Ordering::Relaxed),
+        MAX_SCHED_NS.load(Ordering::Relaxed),
+    )
+}
+
 /// Tenencias de más de 10 ms, en el orden de [`SITES`].
 pub fn long_holds() -> [u64; 4] {
     core::array::from_fn(|i| LONG_HOLDS[i].load(Ordering::Relaxed))
@@ -139,6 +164,8 @@ pub fn reset_stats() {
         MAX_WAIT_NS[c].store(0, Ordering::Relaxed);
     }
     MAX_HOLD_NS.store(0, Ordering::Relaxed);
+    MAX_IRQ_NS.store(0, Ordering::Relaxed);
+    MAX_SCHED_NS.store(0, Ordering::Relaxed);
     for l in &LONG_HOLDS {
         l.store(0, Ordering::Relaxed);
     }

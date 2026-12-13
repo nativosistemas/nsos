@@ -320,6 +320,7 @@ pub fn count(id: u32) -> u32 {
 }
 
 fn irq(raw: *mut TrapFrame) -> *mut TrapFrame {
+    let t0 = time::now_ns();
     let id = gic::ack();
     COUNTS[id as usize % 1024].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     match id {
@@ -327,11 +328,13 @@ fn irq(raw: *mut TrapFrame) -> *mut TrapFrame {
         time::TIMER_INTID => {
             time::on_tick();
             gic::eoi(id);
+            crate::smp::note_irq(time::now_ns().saturating_sub(t0));
             sched::schedule(raw)
         }
         id if gic::valid_spi(id) => {
             crate::irq::on_irq(id);
             gic::eoi(id);
+            crate::smp::note_irq(time::now_ns().saturating_sub(t0));
             sched::schedule(raw)
         }
         _ => {
