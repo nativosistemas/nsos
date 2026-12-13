@@ -12,7 +12,10 @@
 //!
 //! * al volver a una cell, en la ruta de salida de cada arquitectura,
 //!   **después** de pasar a la pila del hilo elegido ([`nsos_smp_leave`]);
-//! * en el hilo *idle*, justo antes de detener el núcleo ([`idle`]).
+//! * en el hilo *idle*, justo antes de detener el núcleo ([`idle`]);
+//! * en un hilo del kernel, durante un trabajo lento que solo toca datos con
+//!   lock propio ([`unlocked`]; hoy, el hilo de la consola mientras escribe
+//!   en el UART).
 //!
 //! Así, con el lock, el kernel es monoprocesador: las invariantes de un solo
 //! núcleo (las estructuras sin lock propio, las interrupciones apagadas como
@@ -27,9 +30,11 @@
 //! # Invariantes
 //! - El lock es del núcleo, no del hilo: un hilo del kernel que cambia de
 //!   núcleo lo encuentra tomado por el nuevo.
-//! - Nada que corre sin el lock toca estructuras compartidas: los stubs de
-//!   entrada solo usan las del propio núcleo y la pila del hilo actual, y el
-//!   arranque de un secundario solo las de su núcleo hasta tomar el lock.
+//! - Nada que corre sin el lock toca estructuras compartidas sin lock
+//!   propio: los stubs de entrada solo usan las del propio núcleo y la pila
+//!   del hilo actual, el arranque de un secundario solo las de su núcleo
+//!   hasta tomar el lock, y lo que corre en [`unlocked`] solo datos con su
+//!   propio lock.
 
 use crate::boot::limine;
 use crate::kprintln;
@@ -91,6 +96,26 @@ fn release() {
     debug_assert_eq!(BKL.owner.load(Ordering::Relaxed), cpu());
     BKL.owner.store(NONE, Ordering::Relaxed);
     BKL.serving.fetch_add(1, Ordering::Release);
+}
+
+/// Corre `f` sin el lock grande, desde un hilo del kernel. Es para trabajo
+/// lento que solo toca datos con lock propio (un `SpinLock` o
+/// `IrqSpinLock`, nunca las interrupciones apagadas como exclusión): sin
+/// esto, el núcleo que lo hace frena toda entrada al kernel de los demás
+/// (una cell que hace syscalls en otro núcleo espera a que termine). Se
+/// suelta sobre la pila del hilo actual, como pide el modelo (`release` en
+/// `Smp.lean`). Si llega una interrupción, la ruta de entrada lo vuelve a
+/// tomar y el hilo sigue con él: al terminar, `f` lo toma solo si no lo
+/// tiene.
+pub fn unlocked<R>(f: impl FnOnce() -> R) -> R {
+    crate::arch::cpu::without_interrupts(|| {
+        if BKL.owner.load(Ordering::Relaxed) == cpu() {
+            release();
+        }
+    });
+    let r = f();
+    crate::arch::cpu::without_interrupts(enter);
+    r
 }
 
 /// Ruta de salida hacia una cell: ya sobre la pila del hilo elegido, suelta

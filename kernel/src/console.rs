@@ -95,7 +95,10 @@ fn drain_forever() {
             crate::arch::yield_now();
             continue;
         }
-        uart_write(&mut SERIAL.lock(), &buf[..n]);
+        // El UART es lento (en una VM, cada byte es una salida al
+        // hipervisor): sin el lock grande, las cells de los demás núcleos
+        // siguen entrando al kernel mientras tanto. `SERIAL` tiene su lock.
+        crate::smp::unlocked(|| uart_write(&mut SERIAL.lock(), &buf[..n]));
         for t in waiters {
             sched::wake(t);
         }

@@ -206,8 +206,12 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    la vez (`kernel/src/smp.rs`), así que las invariantes de un núcleo
    siguen valiendo; lo que es por núcleo (pila de entrada y variables de
    KPTI, TSS, lugares de PCID) vive en la página de cada uno. Lo que
-   queda: (a) una cell que hace muchas syscalls frena al kernel en los
-   demás núcleos (negación de servicio leve, acotada por las cuotas);
+   queda: (a) mientras un núcleo está en el kernel, los demás esperan
+   para entrar: una cell que hace muchas syscalls, o un hilo del kernel
+   con trabajo largo (arrancar cells), frena las syscalls de las cells de
+   los otros núcleos, y una reserva de CPU asegura tiempo de CPU pero no
+   acceso al kernel (el hilo de la consola escribe en el UART sin el lock
+   para no sumar a esto);
    (b) un hilo despertado espera al próximo tick de un núcleo libre, y
    `kill` sobre una cell que corre en otro núcleo surte efecto en su
    próxima entrada al kernel o su próximo tick (a lo sumo una porción de
