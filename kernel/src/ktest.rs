@@ -746,6 +746,23 @@ pub fn run_migration(origin: bool) -> bool {
         return false;
     }
     sched::wait_all();
+    if crate::smp::online() > 1 {
+        let mut line = alloc::format!(
+            "ktest: lock grande con las cells (tenencia máxima {} µs):",
+            crate::smp::max_hold() / 1000
+        );
+        for c in 0..crate::smp::online() {
+            let (ticks, wait, max_wait) = crate::smp::cpu_stats(c);
+            line.push_str(&alloc::format!(
+                " núcleo {}: {} ticks, {} ms de espera (máx {} µs);",
+                c,
+                ticks,
+                wait / 1_000_000,
+                max_wait / 1000
+            ));
+        }
+        kprintln!("{}", line);
+    }
     let exits = crate::cell::EXITS.lock().clone();
     let mut ok = true;
     for name in cells {
@@ -901,6 +918,7 @@ pub fn run_cells() -> bool {
     // idle): el idle solo corre con la cola vacía, y las `acaparadora` que
     // giran no la dejan vacía. Arrancadas desde acá, las últimas esperaban
     // a que terminaran las primeras, y `puntual` competía con menos.
+    crate::smp::reset_stats();
     let result = Arc::new(crate::sync::IrqSpinLock::new(None));
     let r = result.clone();
     sched::spawn("arranque", move || {

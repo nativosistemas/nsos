@@ -144,6 +144,7 @@ pub fn id() -> u32 {
 /// Llamado por el handler del timer. Cuenta solo los del BSP: cada núcleo
 /// tiene su timer, pero los ticks miden el tiempo.
 pub fn on_tick() {
+    crate::smp::count_tick();
     if super::gdt::cpu_index() == 0 {
         TICKS.fetch_add(1, Ordering::Relaxed);
     }

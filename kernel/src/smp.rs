@@ -71,23 +71,43 @@ static BKL: Bkl = Bkl {
 /// Núcleos en marcha.
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 
-/// Medición del lock grande (para ktest y para ver dónde se nota): tiempo
-/// total esperado para tomarlo, la espera más larga y la tenencia más
-/// larga (desde que lo toma un núcleo hasta que lo suelta), en ns.
-static WAIT_NS: AtomicU64 = AtomicU64::new(0);
-static MAX_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+/// Medición del lock grande por núcleo (para ktest y para ver dónde se
+/// nota): ticks del timer, tiempo esperado para tomarlo y espera más larga
+/// (en ns), desde [`reset_stats`]. Y la tenencia más larga de cualquiera.
+static TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static WAIT_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static MAX_WAIT_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static MAX_HOLD_NS: AtomicU64 = AtomicU64::new(0);
 /// Cuándo tomó el lock cada núcleo (0: no se mide, como el arranque).
 static HELD_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// Lo medido del lock grande: `(espera total, espera más larga, tenencia
-/// más larga)` en ns.
-pub fn bkl_stats() -> (u64, u64, u64) {
+/// Un tick del timer en este núcleo (lo cuentan las arquitecturas).
+pub fn count_tick() {
+    TICKS[cpu()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Pone en cero lo medido.
+pub fn reset_stats() {
+    for c in 0..MAX_CPUS {
+        TICKS[c].store(0, Ordering::Relaxed);
+        WAIT_NS[c].store(0, Ordering::Relaxed);
+        MAX_WAIT_NS[c].store(0, Ordering::Relaxed);
+    }
+    MAX_HOLD_NS.store(0, Ordering::Relaxed);
+}
+
+/// Lo medido en el núcleo `c`: `(ticks, espera total, espera más larga)`.
+pub fn cpu_stats(c: usize) -> (u64, u64, u64) {
     (
-        WAIT_NS.load(Ordering::Relaxed),
-        MAX_WAIT_NS.load(Ordering::Relaxed),
-        MAX_HOLD_NS.load(Ordering::Relaxed),
+        TICKS[c].load(Ordering::Relaxed),
+        WAIT_NS[c].load(Ordering::Relaxed),
+        MAX_WAIT_NS[c].load(Ordering::Relaxed),
     )
+}
+
+/// La tenencia más larga del lock (ns).
+pub fn max_hold() -> u64 {
+    MAX_HOLD_NS.load(Ordering::Relaxed)
 }
 
 /// Índice del núcleo actual (0 = el de arranque).
@@ -114,8 +134,8 @@ pub fn enter() {
             core::hint::spin_loop();
         }
         let w = crate::arch::time::now_ns().saturating_sub(t0);
-        WAIT_NS.fetch_add(w, Ordering::Relaxed);
-        MAX_WAIT_NS.fetch_max(w, Ordering::Relaxed);
+        WAIT_NS[me].fetch_add(w, Ordering::Relaxed);
+        MAX_WAIT_NS[me].fetch_max(w, Ordering::Relaxed);
     }
     BKL.owner.store(me, Ordering::Relaxed);
     HELD_SINCE[me].store(crate::arch::time::now_ns(), Ordering::Relaxed);

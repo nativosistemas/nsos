@@ -359,6 +359,7 @@ pub mod time {
     /// Llamado por el handler del timer: cuenta el tick (solo los del
     /// núcleo 0: los ticks miden el tiempo) y lo vuelve a armar.
     pub fn on_tick() {
+        crate::smp::count_tick();
         if super::cpu_index() == 0 {
             TICKS.fetch_add(1, Ordering::Relaxed);
         }
