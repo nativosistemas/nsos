@@ -347,7 +347,9 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
     más difícil: la respuesta de DNS solo se toma del servidor al que se
     preguntó, al puerto y con el identificador de la consulta, que salen
     de la syscall `random` (también los números de secuencia de TCP); el
-    prefijo que da DHCP se limita a 32. Lo que lo descubre, para SSH, es
+    prefijo que da DHCP se limita a 32. Con `ip=` y `dns=` en la línea
+    del kernel, la configuración es fija y no se toma de DHCP (queda el
+    riesgo de una respuesta de DNS falsa). Lo que lo descubre, para SSH, es
     la huella de la clave del servidor (punto 18). Una conexión `tcp` sin
     cifrar no tiene esa defensa. No rompe el aislamiento entre cells: la
     configuración vive en `red`.

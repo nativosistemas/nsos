@@ -384,7 +384,8 @@ fn check_rejects_what_the_model_rejects() {
     assert_eq!(check(&nondet), Err(CheckError::Nondeterministic));
     assert_eq!(check(&flood), Err(CheckError::Unbounded));
     assert_eq!(check(&echo_old), Err(CheckError::Unbounded));
-    // Las mutaciones de `tcp` (`tcpResolveNoWait`, `tcpResolveNondet`).
+    // Las mutaciones de `tcp` (`tcpResolveNoWait`, `tcpResolveNondet`,
+    // `tcpInfoWhileConnecting`).
     let tcp_no_wait = [
         tr(0, true, 1, 1),
         tr(0, true, 4, 0),
@@ -401,6 +402,18 @@ fn check_rejects_what_the_model_rejects() {
     ];
     assert_eq!(check(&tcp_no_wait), Err(CheckError::Unbounded));
     assert_eq!(check(&tcp_nondet), Err(CheckError::Nondeterministic));
+    // `tcpInfoWhileConnecting`: `Info` con un `Connect` en vuelo.
+    let tcp_info_busy = [
+        tr(0, true, 1, 1),
+        tr(0, true, 4, 2),
+        tr(1, false, 2, 0),
+        tr(1, false, 3, 0),
+        tr(2, false, 5, 0),
+        tr(2, false, 6, 0),
+        tr(1, true, 7, 3),
+        tr(3, false, 8, 1),
+    ];
+    assert_eq!(check(&tcp_info_busy), Err(CheckError::Mixed));
     assert_eq!(check(&[]), Ok(0));
     // Tres mensajes seguidos del cliente.
     let three = [tr(0, true, 1, 1), tr(1, true, 2, 2), tr(2, true, 3, 3)];
