@@ -84,6 +84,8 @@ verify:
 
 # Pruebas de Kani sobre el código Rust (ver verification/kani.md)
 kani:
+	# TEMPORAL (PR del SMP): el contraejemplo concreto de smp_switch_is_safe.
+	-cargo kani -p nsos-kcore --harness asid::proofs::smp_switch_is_safe -Z concrete-playback --concrete-playback=print
 	cargo kani -p nsos-abi
 	cargo kani -p nsos-kcore
 	cargo kani -p nsos-link
