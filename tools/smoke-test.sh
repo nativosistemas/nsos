@@ -111,6 +111,16 @@ if [[ $# -eq 0 ]]; then
     }
     tail -n 1 "$log"
 fi
+# DHCP y DNS (una vez por arquitectura): ver tools/dns-test.py; escucha en
+# el puerto 53 del host (root o net.ipv4.ip_unprivileged_port_start=53).
+if [[ $# -eq 0 ]]; then
+    log="$ROOT/build/$ARCH-dns.log"
+    "$ROOT/tools/dns-test.py" >"$log" 2>&1 || {
+        cat "$log"
+        exit 1
+    }
+    tail -n 1 "$log"
+fi
 # Cliente SSH contra un servidor paramiko en el host (una vez por
 # arquitectura). Ver tools/ssh-test.py; hace falta `pip install paramiko`.
 if [[ $# -eq 0 ]]; then

@@ -90,6 +90,7 @@ kani:
 	cargo kani -p nsos-store
 	cargo kani -p nsos-contract
 	cargo kani -p nsos-ssh
+	cargo kani -p nsos-tcpip
 
 clean:
 	cargo clean

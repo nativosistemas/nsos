@@ -321,9 +321,20 @@ pub fn boot_console() -> Result<(), &'static str> {
 /// Placa de red virtio.
 pub const VIRTIO_NET: (u16, u16) = (0x1AF4, 0x1000);
 
-/// Configuración IPv4 de `red`: la de la red de usuario de QEMU
-/// (10.0.2.15/24, puerta de enlace 10.0.2.2). Fija: todavía sin DHCP.
-const NET_CONFIG: [u8; 9] = [10, 0, 2, 15, 24, 10, 0, 2, 2];
+/// Configuración de `red` (`nsos_abi::netcfg`): por DHCP, salvo lo que
+/// fije la línea de comandos (`ip=a.b.c.d/n[,puerta]`, `dns=a.b.c.d`). Un
+/// valor mal escrito se avisa y no se usa.
+fn net_config() -> [u8; nsos_abi::netcfg::SIZE] {
+    use nsos_abi::netcfg::{Arg, NetConfig};
+    let cmdline = limine::CMDLINE.response().map(|c| c.as_str()).unwrap_or("");
+    let mut cfg = NetConfig::default();
+    for arg in cmdline.split_whitespace() {
+        if cfg.parse_arg(arg) == Arg::Invalid {
+            kprintln!("red: \"{}\" está mal escrito; no lo uso", arg);
+        }
+    }
+    cfg.encode()
+}
 
 /// Si hay una placa virtio-net, arranca su driver (`virtnet`, tramas
 /// crudas: flujo `eth`) y la cell `red` (TCP/IP), y devuelve el extremo del
@@ -355,7 +366,9 @@ fn boot_network() -> Result<Option<alloc::sync::Arc<cell::Endpoint>>, &'static s
     let (eth_drv, eth_red) = cell::channel_create(eth::ID);
     let (tcp_red, tcp_user) = cell::channel_create(tcp::ID);
     let config = Cap {
-        object: cell::KObject::Memory(cell::MemObj::from_bytes(&NET_CONFIG).ok_or("sin memoria")?),
+        object: cell::KObject::Memory(
+            cell::MemObj::from_bytes(&net_config()).ok_or("sin memoria")?,
+        ),
         rights: nsos_abi::Rights::READ,
     };
     let virtnet = module("virtnet").ok_or("falta el módulo virtnet")?;

@@ -701,11 +701,18 @@ def eth : Contract := ⟨0, [⟨0, .ab, 1, 0⟩, ⟨0, .ba, 2, 0⟩, ⟨0, .ba, 
 
 theorem eth_is_stream : streamB eth = true ∧ check eth = none := by decide
 
-/-- `tcp` (un cliente ↔ `red`): pedir conexiones. Estados: `Ready` 0,
-`Connecting` 1. `Connect` 1 (dirección y puerto) lleva a `Connecting`;
-`red` contesta `Connected` 2 (con el extremo del cliente de un canal
-`tcp_data`) o `Refused` 3, y se vuelve a `Ready`: un pedido por vez, cota 1. -/
-def tcp : Contract := ⟨0, [⟨0, .ab, 1, 1⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩]⟩
+/-- `tcp` (un cliente ↔ `red`): pedir conexiones, nombres y la configuración
+de la red. Estados: `Ready` 0, `Connecting` 1, `Resolving` 2, `Asking` 3.
+`Connect` 1 (dirección y puerto) lleva a `Connecting`; `red` contesta
+`Connected` 2 (con el extremo del cliente de un canal `tcp_data`) o
+`Refused` 3. `Resolve` 4 (un nombre) lleva a `Resolving`; `red` contesta
+`Resolved` 5 (la dirección IPv4) o `NotFound` 6. `Info` 7 lleva a `Asking`;
+`red` contesta `Config` 8 (dirección, puerta de enlace, servidor de nombres
+y de dónde salieron). Toda respuesta vuelve a `Ready`: un pedido por vez,
+cota 1. -/
+def tcp : Contract := ⟨0, [⟨0, .ab, 1, 1⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩,
+  ⟨0, .ab, 4, 2⟩, ⟨2, .ba, 5, 0⟩, ⟨2, .ba, 6, 0⟩,
+  ⟨0, .ab, 7, 3⟩, ⟨3, .ba, 8, 0⟩]⟩
 
 theorem tcp_check : check tcp = some 1 := by decide
 

@@ -7,18 +7,22 @@
 //! cualesquiera (`fuzz/fuzz_targets/tcpip.rs`).
 //!
 //! Sin heap: los búferes de las conexiones los pone quien la crea. Las
-//! tramas son Ethernet normales ([`MTU`]). La dirección IP es fija (todavía
-//! sin DHCP).
+//! tramas son Ethernet normales ([`MTU`]). La dirección sale de DHCP, salvo
+//! que se fije ([`Setup`]); los nombres se resuelven por DNS ([`Net::resolve`]).
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod name;
+
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
-use smoltcp::socket::tcp;
+use smoltcp::socket::{dhcpv4, dns, tcp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+use smoltcp::wire::{
+    DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr,
+};
 
 /// Tamaño máximo de una trama Ethernet (sin el FCS): 1514 bytes, MTU de IP
 /// de 1500. Viajan en pedazos por el flujo `eth` (`nsos_link::frag`).
@@ -136,8 +140,75 @@ pub struct Ipv4Config {
     pub addr: [u8; 4],
     /// Largo del prefijo de la red.
     pub prefix: u8,
-    /// Puerta de enlace.
-    pub gateway: [u8; 4],
+    /// Puerta de enlace, si hay.
+    pub gateway: Option<[u8; 4]>,
+}
+
+/// Cómo arranca la pila.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setup {
+    /// Dirección fija; `None`: por DHCP.
+    pub fixed: Option<Ipv4Config>,
+    /// Servidor de nombres fijo; `None`: el que dé DHCP.
+    pub dns: Option<[u8; 4]>,
+    /// Semilla del generador de la pila: números de secuencia de TCP,
+    /// puertos e identificadores de DNS y de DHCP. Tiene que ser al azar
+    /// (la syscall `random`): con una fija, alguien en la red adivina los
+    /// identificadores de DNS y falsifica respuestas.
+    pub seed: u64,
+}
+
+/// De dónde salió un dato de la configuración.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// No hay (todavía).
+    None,
+    /// De DHCP.
+    Dhcp,
+    /// Fijo ([`Setup`]).
+    Fixed,
+}
+
+/// La configuración que tiene la pila ahora.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// Dirección y largo del prefijo, si hay.
+    pub addr: Option<([u8; 4], u8)>,
+    /// Puerta de enlace, si hay.
+    pub gateway: Option<[u8; 4]>,
+    /// Servidor de nombres, si hay.
+    pub dns: Option<[u8; 4]>,
+    /// De dónde salió la dirección.
+    pub source: Source,
+    /// De dónde salió el servidor de nombres.
+    pub dns_source: Source,
+}
+
+/// Lugares para sockets: las conexiones, DHCP y DNS.
+pub const SOCKETS: usize = CONNS + 2;
+
+/// Memoria de la pila que pone quien la crea.
+#[derive(Default)]
+pub struct Storage<'a> {
+    sockets: [SocketStorage<'a>; SOCKETS],
+    queries: [Option<dns::DnsQuery>; 1],
+}
+
+/// Una pregunta al servidor de nombres en curso ([`Net::resolve`]).
+pub struct Query(dns::QueryHandle);
+
+/// Por qué no se resolvió un nombre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    /// No es un nombre válido ([`name::valid`]).
+    Invalid,
+    /// No hay servidor de nombres.
+    NoServer,
+    /// Ya hay una pregunta en curso.
+    Busy,
+    /// El servidor dijo que no existe, no tiene una dirección IPv4, o no
+    /// contestó.
+    NotFound,
 }
 
 /// Estado de una conexión, visto desde afuera.
@@ -165,15 +236,22 @@ pub struct Net<'a> {
     handles: [SocketHandle; CONNS],
     in_use: [bool; CONNS],
     next_port: u16,
+    dhcp: Option<SocketHandle>,
+    dns: SocketHandle,
+    status: Status,
+}
+
+fn v4([a, b, c, d]: [u8; 4]) -> Ipv4Address {
+    Ipv4Address::new(a, b, c, d)
 }
 
 impl<'a> Net<'a> {
-    /// Crea la pila con la MAC del dispositivo, la configuración IPv4 y
+    /// Crea la pila con la MAC del dispositivo, cómo arranca ([`Setup`]) y
     /// [`CONNS`] conexiones, cada una con sus búferes de recepción y envío.
     pub fn new(
         mac: [u8; 6],
-        cfg: Ipv4Config,
-        storage: &'a mut [SocketStorage<'a>; CONNS],
+        setup: Setup,
+        storage: &'a mut Storage<'a>,
         buffers: [(&'a mut [u8], &'a mut [u8]); CONNS],
         now_ms: u64,
     ) -> Net<'a> {
@@ -182,32 +260,158 @@ impl<'a> Net<'a> {
             tx: Frames::new(),
         };
         let hw = HardwareAddress::Ethernet(EthernetAddress(mac));
-        let mut iface = Interface::new(
-            Config::new(hw),
-            &mut dev,
-            Instant::from_millis(now_ms as i64),
-        );
-        let [a, b, c, d] = cfg.addr;
-        iface.update_ip_addrs(|ips| {
-            let _ = ips.push(IpCidr::new(IpAddress::v4(a, b, c, d), cfg.prefix));
-        });
-        let [a, b, c, d] = cfg.gateway;
-        let _ = iface
-            .routes_mut()
-            .add_default_ipv4_route(Ipv4Address::new(a, b, c, d));
-        let mut sockets = SocketSet::new(&mut storage[..]);
+        let mut config = Config::new(hw);
+        config.random_seed = setup.seed;
+        let iface = Interface::new(config, &mut dev, Instant::from_millis(now_ms as i64));
+        let mut sockets = SocketSet::new(&mut storage.sockets[..]);
         let handles = buffers.map(|(rx, tx)| {
             let s = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
             sockets.add(s)
         });
-        Net {
+        let dns_servers: &[IpAddress] = match &setup.dns {
+            Some(d) => &[IpAddress::Ipv4(v4(*d))],
+            None => &[],
+        };
+        let dns = sockets.add(dns::Socket::new(dns_servers, &mut storage.queries[..]));
+        let dhcp = setup
+            .fixed
+            .is_none()
+            .then(|| sockets.add(dhcpv4::Socket::new()));
+        let mut net = Net {
             dev,
             iface,
             sockets,
             handles,
             in_use: [false; CONNS],
             next_port: EPHEMERAL,
+            dhcp,
+            dns,
+            status: Status {
+                addr: None,
+                gateway: None,
+                dns: setup.dns,
+                source: Source::None,
+                dns_source: if setup.dns.is_some() {
+                    Source::Fixed
+                } else {
+                    Source::None
+                },
+            },
+        };
+        if let Some(f) = setup.fixed {
+            net.set_addr(Some((f.addr, f.prefix)), f.gateway, Source::Fixed);
         }
+        net
+    }
+
+    /// Pone (o quita) la dirección y la puerta de enlace.
+    fn set_addr(&mut self, addr: Option<([u8; 4], u8)>, gateway: Option<[u8; 4]>, src: Source) {
+        self.iface.update_ip_addrs(|ips| {
+            ips.clear();
+            if let Some((a, p)) = addr {
+                let _ = ips.push(IpCidr::Ipv4(Ipv4Cidr::new(v4(a), p)));
+            }
+        });
+        let routes = self.iface.routes_mut();
+        routes.remove_default_ipv4_route();
+        if let Some(g) = gateway {
+            let _ = routes.add_default_ipv4_route(v4(g));
+        }
+        self.status.addr = addr;
+        self.status.gateway = gateway;
+        self.status.source = if addr.is_some() { src } else { Source::None };
+    }
+
+    /// Pone (o quita) el servidor de nombres que dio DHCP, si no hay uno
+    /// fijo.
+    fn set_dhcp_dns(&mut self, dns: Option<[u8; 4]>) {
+        if self.status.dns_source == Source::Fixed {
+            return;
+        }
+        let servers: &[IpAddress] = match &dns {
+            Some(d) => &[IpAddress::Ipv4(v4(*d))],
+            None => &[],
+        };
+        self.sockets
+            .get_mut::<dns::Socket>(self.dns)
+            .update_servers(servers);
+        self.status.dns = dns;
+        self.status.dns_source = if dns.is_some() {
+            Source::Dhcp
+        } else {
+            Source::None
+        };
+    }
+
+    /// Lo que dijo el servidor DHCP, si dijo algo. `true` si cambió la
+    /// configuración.
+    fn dhcp_event(&mut self) -> bool {
+        let Some(h) = self.dhcp else { return false };
+        let got = match self.sockets.get_mut::<dhcpv4::Socket>(h).poll() {
+            None => return false,
+            Some(dhcpv4::Event::Deconfigured) => None,
+            Some(dhcpv4::Event::Configured(c)) => Some((
+                (c.address.address().octets(), c.address.prefix_len()),
+                c.router.map(|r| r.octets()),
+                c.dns_servers.first().map(|d| d.octets()),
+            )),
+        };
+        match got {
+            Some((addr, gateway, dns)) => {
+                self.set_addr(Some(addr), gateway, Source::Dhcp);
+                self.set_dhcp_dns(dns);
+            }
+            None => {
+                self.set_addr(None, None, Source::None);
+                self.set_dhcp_dns(None);
+            }
+        }
+        true
+    }
+
+    /// La configuración de ahora.
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    /// Empieza a resolver `name` (su dirección IPv4). La respuesta, con
+    /// [`Net::query_result`].
+    pub fn resolve(&mut self, name: &[u8]) -> Result<Query, ResolveError> {
+        let name = name::valid(name).ok_or(ResolveError::Invalid)?;
+        if self.status.dns.is_none() {
+            return Err(ResolveError::NoServer);
+        }
+        let s = self.sockets.get_mut::<dns::Socket>(self.dns);
+        match s.start_query(self.iface.context(), name, DnsQueryType::A) {
+            Ok(h) => Ok(Query(h)),
+            Err(dns::StartQueryError::NoFreeSlot) => Err(ResolveError::Busy),
+            Err(_) => Err(ResolveError::Invalid),
+        }
+    }
+
+    /// La respuesta a una pregunta. `Err(q)` si todavía no llegó (la
+    /// pregunta sigue en curso).
+    pub fn query_result(&mut self, q: Query) -> Result<Result<[u8; 4], ResolveError>, Query> {
+        let s = self.sockets.get_mut::<dns::Socket>(self.dns);
+        match s.get_query_result(q.0) {
+            Err(dns::GetQueryResultError::Pending) => Err(q),
+            Err(dns::GetQueryResultError::Failed) => Ok(Err(ResolveError::NotFound)),
+            Ok(addrs) => Ok(addrs
+                .iter()
+                .find_map(|a| match a {
+                    IpAddress::Ipv4(a) => Some(a.octets()),
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                })
+                .ok_or(ResolveError::NotFound)),
+        }
+    }
+
+    /// Abandona una pregunta.
+    pub fn cancel(&mut self, q: Query) {
+        self.sockets
+            .get_mut::<dns::Socket>(self.dns)
+            .cancel_query(q.0);
     }
 
     /// Una trama que llegó de la red. `false` si no entra (se descarta).
@@ -223,7 +427,9 @@ impl<'a> Net<'a> {
     /// Procesa lo que llegó y lo que hay que mandar. Devuelve si cambió algo.
     pub fn poll(&mut self, now_ms: u64) -> bool {
         let t = Instant::from_millis(now_ms as i64);
-        self.iface.poll(t, &mut self.dev, &mut self.sockets) != smoltcp::iface::PollResult::None
+        let changed = self.iface.poll(t, &mut self.dev, &mut self.sockets)
+            != smoltcp::iface::PollResult::None;
+        self.dhcp_event() || changed
     }
 
     /// Cuánto se puede esperar antes de volver a llamar a [`Net::poll`] (en
@@ -341,10 +547,6 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
-    struct Side {
-        storage: [SocketStorage<'static>; CONNS],
-    }
-
     fn bufs() -> [(&'static mut [u8], &'static mut [u8]); CONNS] {
         core::array::from_fn(|_| {
             let rx: &'static mut [u8] = Vec::leak(std::vec![0u8; 2048]);
@@ -353,20 +555,23 @@ mod tests {
         })
     }
 
+    fn stack(mac: u8, setup: Setup) -> Net<'static> {
+        let storage: &'static mut Storage<'static> = Box::leak(Box::default());
+        Net::new([2, 0, 0, 0, 0, mac], setup, storage, bufs(), 0)
+    }
+
     fn net(mac: u8, ip: u8) -> Net<'static> {
-        let side: &'static mut Side = Box::leak(Box::new(Side {
-            storage: Default::default(),
-        }));
-        Net::new(
-            [2, 0, 0, 0, 0, mac],
-            Ipv4Config {
-                addr: [10, 0, 0, ip],
-                prefix: 24,
-                gateway: [10, 0, 0, 254],
+        stack(
+            mac,
+            Setup {
+                fixed: Some(Ipv4Config {
+                    addr: [10, 0, 0, ip],
+                    prefix: 24,
+                    gateway: Some([10, 0, 0, 254]),
+                }),
+                dns: None,
+                seed: mac as u64,
             },
-            &mut side.storage,
-            bufs(),
-            0,
         )
     }
 

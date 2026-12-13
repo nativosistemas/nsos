@@ -694,3 +694,28 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
   paramiko en el host; clave rechazada, contraseñas malas, la buena con la
   shell y `~.`, y el servidor que cierra. Aceptar la clave sin preguntar,
   ignorar `~.` o mostrar la contraseña lo hacen fallar (también en el host).
+
+## DHCP y DNS (hecho)
+
+* `red` pide la dirección, la puerta de enlace y el servidor de nombres por
+  DHCP, y resuelve nombres por DNS (los sockets `dhcpv4` y `dns` de
+  smoltcp). La línea de comandos del kernel puede fijar la dirección
+  (`ip=a.b.c.d/n[,puerta]`) y el servidor de nombres (`dns=a.b.c.d`); el
+  formato que el kernel le pasa a `red` es `nsos_abi::netcfg`, con Kani
+  (`encode_decode_any`, `decode_any`, `ipv4_text_any`, `parse_ipv4_any`;
+  tres mutaciones).
+* El contrato `tcp` suma `Resolve` → `Resolved`/`NotFound` e `Info` →
+  `Config`, un pedido por vez. Modelo primero: `Contract.tcp` en Lean
+  (`tcp_check`, cota 1; tres mutaciones del modelo lo rompen) y la tabla de
+  Rust comparada con el modelo (`contract_model`; una mutación).
+* Antes de preguntar, `red` comprueba que sea un nombre de máquina
+  (`name::valid`, Kani `valid_any`, dos mutaciones): una dirección mal
+  escrita no sale como pregunta.
+* La semilla de smoltcp era 0: números de secuencia de TCP e
+  identificadores de DNS predecibles. Ahora sale de la syscall `random`.
+* Consola: `red` (la configuración y de dónde salió), `dns <nombre>`, y
+  `tcp` y `ssh` aceptan nombres.
+* Pruebas: `crates/tcpip/tests/dhcp_dns.rs` contra un servidor DHCP y DNS
+  de prueba (tres mutaciones), fuzz `tcpip` con DHCP y DNS, y
+  `tools/dns-test.py` en QEMU con un servidor de nombres de prueba en el
+  host (dos mutaciones).

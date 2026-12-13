@@ -124,6 +124,18 @@ def main() -> int:
         type_(b"tiempo\r")
         expect("nsos arrancó hace".encode())
         expect(b"nsos> ")
+        # La red de usuario de QEMU da la dirección y el servidor de nombres
+        # por DHCP (puede tardar un momento en llegar).
+        for _ in range(20):
+            type_(b"red\r")
+            got = expect(b"nsos> ").replace(b"\r", b"")
+            if "todavía ninguna".encode() not in got:
+                break
+            time.sleep(0.5)
+        for want in ["dirección: 10.0.2.15/24 (DHCP)", "puerta de enlace: 10.0.2.2\n",
+                     "servidor de nombres: 10.0.2.3 (DHCP)"]:
+            if want.encode() not in got:
+                raise SystemExit(f"FALLO [consola]: red: {got!r}")
         type_(f"tcp 10.0.2.2 {port} hola red\r".encode())
         expect(b"conectado")
         got = expect(b"nsos> ")
