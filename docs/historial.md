@@ -787,7 +787,11 @@ Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
   los marcos. Con el lock tomado frenaban las syscalls de las cells de los
   otros núcleos: la prueba de `puntual` lo mostró en KVM (el UART) y en
   ARM64 emulado (ktest midió `mem_create` de 1 MiB de hasta 185 ms, y 213 de
-  más de 10 ms). Y un núcleo que vuelve
+  más de 10 ms). También lo frenaba la búsqueda de marcos contiguos del
+  allocador, con las interrupciones apagadas en su lock: ktest mide el
+  tramo más largo con interrupciones apagadas por un `IrqSpinLock` y dónde
+  se tomó, y marcaba 140 ms; ahora busca de a palabras (`last_used`).
+  Y un núcleo que vuelve
   a un hilo del kernel le cede el lock a otro que lo espera
   (`nsos_smp_yield`): si no, uno que corría hilos del kernel seguidos no lo
   soltaba nunca (la CI midió esperas de 261 ms). Modelo antes del código: `Smp.lean`
