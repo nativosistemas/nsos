@@ -9,16 +9,20 @@
 //! de context switch.
 //!
 //! KPTI (`super::kpti`): los stubs están en `.kpti_text`, que ven las tablas
-//! de usuario. Desde anillo 3 la CPU deja el marco en la pila de entrada
-//! (`TSS.RSP0`); `nsos_trap_common` carga la raíz del kernel y copia el
+//! de usuario. Desde anillo 3 la CPU deja el marco en la pila de entrada del
+//! núcleo (`TSS.RSP0`); `nsos_trap_common` carga la raíz del kernel y copia el
 //! marco a la pila de kernel del hilo. Al volver a anillo 3, copia el marco
 //! de `iretq` a la pila de entrada y carga la raíz de usuario.
 //!
 //! # Invariantes (`unsafe`)
 //! - Los stubs respetan el ABI de la CPU: la pila queda alineada a 16 antes
 //!   del `call` (5 palabras de la CPU + 2 + 15 registros = 22 palabras).
-//! - Lo que tocan los stubs antes de cambiar de raíz (la pila de entrada,
-//!   `NSOS_KERNEL_CR3`, `NSOS_KSTACK_TOP`) está en `.kpti_data`.
+//! - Lo que tocan los stubs antes de cambiar de raíz (la página del núcleo,
+//!   `kpti::CpuPage`, con su pila de entrada) está en `.kpti_data`.
+//! - Varios núcleos (`crate::smp`): `trap_entry` toma el lock grande antes
+//!   que nada, y la salida hacia anillo 3 lo suelta (`nsos_smp_leave`) recién
+//!   en la pila del hilo elegido; después solo toca esa pila y la página del
+//!   núcleo.
 //! - El `TrapFrame` devuelto por `trap_entry` debe ser uno guardado por un
 //!   stub (o fabricado por el scheduler con el mismo layout) en una pila que
 //!   siga viva.
@@ -83,21 +87,48 @@ nsos_isr_\n:
     .quad nsos_isr_\n
 .endm
 
+// `reg` = la página de este núcleo (`kpti::CpuPage`): el núcleo `i` tiene
+// su TSS en el selector `tss + 16 * i` y su página en `NSOS_PERCPU + 4096 *
+// i`. `str` lee el selector sin tocar memoria (sirve con las tablas de
+// usuario). Pisa `rax` y los flags.
+.macro PERCPU reg
+    .ifc \reg, rax
+    xor eax, eax
+    str ax
+    sub eax, {tss}
+    shl eax, 8
+    push rbx
+    lea rbx, [rip + NSOS_PERCPU]
+    add rax, rbx
+    pop rbx
+    .else
+    xor eax, eax
+    str ax
+    sub eax, {tss}
+    shl eax, 8
+    lea \reg, [rip + NSOS_PERCPU]
+    add \reg, rax
+    .endif
+.endm
+
 .section .kpti_text, "ax"
 .global nsos_trap_common
 nsos_trap_common:
     // Desde anillo 3 (CS del marco: rsp+24), con las tablas de usuario y en
     // la pila de entrada: cargar las del kernel y pasar a la pila del hilo,
-    // copiando rbx, rax y las 7 palabras del marco (72 bytes).
+    // copiando rbx, rax y las 7 palabras del marco (72 bytes). Las variables
+    // son las de la página de este núcleo (`kpti::CpuPage`), que sale del
+    // selector de su TSS.
     test qword ptr [rsp + 24], 3
     jz nsos_trap_save
     push rax
     push rbx
+    PERCPU rbx
     mov rax, cr3
-    mov [rip + NSOS_ENTRY_CR3], rax
-    mov rax, [rip + NSOS_KERNEL_CR3]
+    mov [rbx + {entry_cr3}], rax
+    mov rax, [rbx + {kernel_cr3}]
     mov cr3, rax
-    mov rax, [rip + NSOS_KSTACK_TOP]
+    mov rax, [rbx + {kstack_top}]
     sub rax, 72
     .irp off, 0, 8, 16, 24, 32, 40, 48, 56, 64
     mov rbx, [rsp + \off]
@@ -127,6 +158,13 @@ nsos_trap_save:
     mov rdi, rsp
     call {entry}
     mov rsp, rax
+    // Hacia anillo 3 (CS del marco: rsp+144): ya en la pila del hilo
+    // elegido, soltar el lock grande (`crate::smp`). La pila queda alineada
+    // a 16 (invariante de los marcos).
+    test qword ptr [rsp + 144], 3
+    jz 1f
+    call nsos_smp_leave
+1:
     pop r15
     pop r14
     pop r13
@@ -144,22 +182,24 @@ nsos_trap_save:
     pop rax
     add rsp, 16
     // Hacia anillo 3: copiar rbx, rax y el marco de `iretq` (7 palabras) a
-    // la pila de entrada y cargar las tablas de usuario.
+    // la pila de entrada de este núcleo y cargar las tablas de usuario.
     test qword ptr [rsp + 8], 3
     jz 2f
     push rax
     push rbx
-    lea rax, [rip + NSOS_ENTRY_STACK + {entry_size} - 56]
+    PERCPU rax
+    lea rax, [rax + {page_size} - 56]
     .irp off, 0, 8, 16, 24, 32, 40, 48
     mov rbx, [rsp + \off]
     mov [rax + \off], rbx
     .endr
     mov rsp, rax
-    mov rax, [rip + NSOS_USER_CR3]
-    mov cr3, rax
+    and rax, -{page_size}
+    mov rbx, [rax + {user_cr3}]
+    mov cr3, rbx
     // PCID: si se cargó vaciando, la próxima vez no hace falta.
     mov rbx, [rip + NSOS_NOFLUSH]
-    or [rip + NSOS_USER_CR3], rbx
+    or [rax + {user_cr3}], rbx
     pop rbx
     pop rax
 2:
@@ -188,8 +228,17 @@ nsos_isr_table:
 .noaltmacro
 "#,
     entry = sym trap_entry,
-    entry_size = const super::kpti::ENTRY_STACK_SIZE,
+    page_size = const super::kpti::PERCPU_SIZE,
+    entry_cr3 = const super::kpti::PERCPU_ENTRY_CR3,
+    kernel_cr3 = const super::kpti::PERCPU_KERNEL_CR3,
+    kstack_top = const super::kpti::PERCPU_KSTACK_TOP,
+    user_cr3 = const super::kpti::PERCPU_USER_CR3,
+    tss = const gdt::TSS_SEL,
 );
+
+// `PERCPU` calcula `(selector - tss) * 256`: páginas de 4096 y descriptores
+// de TSS de 16 bytes.
+const _: () = assert!(super::kpti::PERCPU_SIZE == 4096);
 
 extern "C" {
     static nsos_isr_table: [u64; NUM_STUBS];
@@ -244,7 +293,7 @@ static IDT: Idt = Idt(UnsafeCell::new([Gate::EMPTY; 256]));
 /// Vector de la interrupción de software para ceder la CPU.
 pub const YIELD_VECTOR: u8 = 0x81;
 
-/// Instala la IDT.
+/// Arma la IDT (en el BSP) y la carga.
 pub fn init() {
     // SAFETY: ver invariantes del módulo; la tabla de stubs la genera el
     // ensamblador de arriba y tiene exactamente 256 entradas.
@@ -255,6 +304,15 @@ pub fn init() {
             let ist = if v == 8 { gdt::IST_DOUBLE_FAULT } else { 0 };
             *gate = Gate::new(table[v], ist, 0);
         }
+    }
+    load();
+}
+
+/// Carga la IDT (la misma en todos los núcleos), ya armada por [`init`].
+pub fn load() {
+    // SAFETY: la IDT es `static` y después de `init` solo la lee la CPU.
+    unsafe {
+        let idt = &*IDT.0.get();
         #[repr(C, packed)]
         struct Ptr {
             limit: u16,
@@ -273,6 +331,9 @@ extern "C" fn trap_entry(frame: *mut TrapFrame) -> *mut TrapFrame {
     // SAFETY: el stub pasa un puntero a un TrapFrame recién guardado en la
     // pila actual, válido y exclusivo durante esta llamada.
     let f = unsafe { &mut *frame };
+    // Primero, el lock grande: con él, el resto del kernel corre en un
+    // núcleo a la vez (`crate::smp`).
+    crate::smp::enter();
     if f.cs & 3 == 3 {
         super::kpti::check_entry();
     }

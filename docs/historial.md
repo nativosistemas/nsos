@@ -767,3 +767,37 @@ Primera mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
 * ktest `handoff: channel_call le pasó la CPU al servidor` (`cliente` le
   pide a `contador` con `channel_call`), y la línea final de la prueba
   cuenta los handoffs.
+
+## SMP con un lock grande (hecho)
+
+Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
+
+* El kernel arranca los demás núcleos con el pedido MP de Limine (hasta 8;
+  `nosmp` usa uno solo). Cada núcleo tiene su hilo *idle*, su timer y su
+  lugar en el scheduler (`sched::PerCpu`: hilo actual, zombie, comienzo de
+  la porción); la cola de listos es una sola. Las cells corren en paralelo.
+* El kernel corre en un núcleo a la vez: un **lock grande** (`kernel/src/smp.rs`,
+  un ticket lock con dueño) se toma al entrar al kernel y se suelta solo al
+  volver a una cell, **después** de pasar a la pila del hilo elegido, o en
+  el hilo *idle* antes de detener el núcleo. Así siguen valiendo todas las
+  invariantes de un núcleo (estructuras sin lock propio, interrupciones
+  apagadas como exclusión). Modelo antes del código: `Smp.lean`
+  (`stacks_exclusive`: nunca corren dos núcleos sobre la pila de un mismo
+  hilo; `ready_free`: un hilo de la cola no es el actual de ningún núcleo).
+  Mutaciones: soltar el lock antes de cambiar de pila, o elegir sin el lock.
+* x86_64: un TSS (y una pila de doble fallo) por núcleo, y una página por
+  núcleo en `.kpti_data` con las variables de KPTI y su pila de entrada. El
+  stub de interrupción la encuentra por el selector de su TSS (`str`), y
+  hay un stub de `syscall` por núcleo (sin `swapgs`). PCID: cada núcleo
+  tiene sus lugares, y desmapear o liberar una raíz los marca para vaciar
+  en todos (`asid::invalidate_all`, `forget_all`; Kani:
+  `smp_switch_is_safe`, con la mutación de no marcar los otros núcleos).
+* ARM64: el índice del núcleo en `TPIDR_EL1`; cada núcleo carga los
+  registros del MMU del BSP antes de tocar su pila, y habilita su interfaz
+  del GIC y su timer (PPI 27).
+* Las interrupciones de dispositivos siguen yendo al núcleo 0, y los ticks
+  que miden el tiempo son los del núcleo 0.
+* QEMU corre con `-smp 2` en las dos arquitecturas: el arranque exige `smp:
+  2 de 2 núcleos en marcha`, ktest suma `smp: los hilos corren también en
+  otros núcleos` y exige que las cells hayan corrido en más de un núcleo; el
+  caso `sin-azar` corre con `nosmp`.

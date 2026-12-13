@@ -16,6 +16,9 @@
 //!   equivalente del TSS.
 //! - El frame devuelto por `trap_entry` debe ser uno guardado por esta ruta
 //!   (o fabricado con el mismo layout) en una pila que siga viva.
+//! - Varios núcleos (`crate::smp`): `trap_entry` toma el lock grande antes
+//!   que nada, y la salida hacia EL0 lo suelta (`nsos_smp_leave`) recién en
+//!   la pila del hilo elegido; después solo toca esa pila.
 
 use super::{gic, time};
 use crate::sched;
@@ -205,6 +208,13 @@ nsos_trap_common:
     mov x0, sp
     bl {entry}
     mov sp, x0
+    // Hacia EL0 (`SPSR.M` = 0): ya en la pila del hilo elegido, soltar el
+    // lock grande (`crate::smp`).
+    ldr x3, [sp, #264]
+    tst x3, #0xF
+    b.ne 1f
+    bl nsos_smp_leave
+1:
     ldp x2, x3, [sp, #256]
     msr elr_el1, x2
     msr spsr_el1, x3
@@ -255,6 +265,9 @@ extern "C" fn trap_entry(frame: *mut TrapFrame) -> *mut TrapFrame {
     // SAFETY: la rutina común pasa un puntero a un TrapFrame recién guardado
     // en la pila actual, válido y exclusivo durante esta llamada.
     let f = unsafe { &mut *frame };
+    // Primero, el lock grande: con él, el resto del kernel corre en un
+    // núcleo a la vez (`crate::smp`).
+    crate::smp::enter();
     crate::trap::finish(handle(f, frame))
 }
 

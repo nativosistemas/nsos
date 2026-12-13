@@ -18,6 +18,15 @@
 //! Lo que demuestra Kani (`switch_is_safe`), con un modelo de la TLB: si
 //! `switch` dice que no hace falta vaciar, la TLB de ese lugar solo tiene
 //! traducciones de esa misma raíz y vigentes.
+//!
+//! Con varios núcleos cada uno tiene su TLB y su [`Asids`]. Un desmapeo
+//! en un núcleo (`invlpg` solo limpia su TLB) tiene que llegar a los demás:
+//! [`invalidate_all`] y [`forget_all`] anotan el cambio en todos, sin
+//! interrumpirlos; cada uno vacía cuando vuelve a usar esa raíz. Alcanza
+//! porque una raíz está cargada a lo sumo en un núcleo, el que corre el hilo
+//! de su cell (las cells tienen un solo hilo), y los desmapeos de una cell
+//! los hace su propio hilo. Kani (`smp_switch_is_safe`) lo demuestra con
+//! dos núcleos.
 
 /// Lugares (pares de identificadores).
 pub const SLOTS: usize = 8;
@@ -109,6 +118,24 @@ impl Asids {
         if let Some(i) = self.find(root) {
             self.roots[i] = 0;
         }
+    }
+}
+
+/// Se desmapeó algo de `root` en el núcleo `here` (`cpus[here]`), que la
+/// tiene cargada si `loaded_here` (y entonces `invlpg` ya limpió su
+/// identificador del kernel). Ese núcleo vacía después el de usuario; los
+/// demás, los dos.
+pub fn invalidate_all(cpus: &mut [Asids], here: usize, loaded_here: bool, root: u64) {
+    for (i, a) in cpus.iter_mut().enumerate() {
+        let kernel = !(i == here && loaded_here);
+        a.invalidate(root, kernel, true);
+    }
+}
+
+/// Las tablas de `root` se liberaron: ningún núcleo conserva su lugar.
+pub fn forget_all(cpus: &mut [Asids], root: u64) {
+    for a in cpus.iter_mut() {
+        a.forget(root);
     }
 }
 
@@ -209,6 +236,91 @@ mod proofs {
                         }
                         if user[i].root == root {
                             user[i].fresh = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Con dos núcleos: cada uno con su `Asids` y su TLB; una raíz está
+    /// cargada a lo sumo en uno, y se desmapea desde ese (o con la raíz sin
+    /// cargar en ninguno). Con `invalidate_all` y `forget_all`, cada vez que
+    /// `switch` dice que no hace falta vaciar, la TLB de ese lugar solo tiene
+    /// traducciones vigentes de esa raíz. Mutación: con `a.invalidate` solo
+    /// en el núcleo que desmapea (sin `invalidate_all`), falla.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn smp_switch_is_safe() {
+        const CPUS: usize = 2;
+        let mut a = [Asids::new(), Asids::new()];
+        let empty = Tlb {
+            root: 0,
+            fresh: true,
+        };
+        let mut kernel = [[empty; SLOTS]; CPUS];
+        let mut user = [[empty; SLOTS]; CPUS];
+        // Raíz cargada en cada núcleo (0 = la del kernel, sin lugar).
+        let mut loaded = [0u64; CPUS];
+        for _ in 0..4 {
+            let root: u64 = kani::any();
+            kani::assume(root >= 1 && root <= 2);
+            let c: usize = kani::any();
+            kani::assume(c < CPUS);
+            match kani::any::<u8>() % 4 {
+                0 => {
+                    // El núcleo `c` pasa a correr la cell de `root` (que no
+                    // corre en el otro).
+                    kani::assume(loaded[1 - c] != root);
+                    let s = a[c].switch(root);
+                    assert!(s.slot < SLOTS);
+                    for (tlb, flush) in [
+                        (&mut kernel[c][s.slot], s.flush_kernel),
+                        (&mut user[c][s.slot], s.flush_user),
+                    ] {
+                        if !flush {
+                            assert!(tlb.root == 0 || (tlb.root == root && tlb.fresh));
+                        }
+                        *tlb = Tlb { root, fresh: true };
+                    }
+                    loaded[c] = root;
+                }
+                1 => {
+                    // El núcleo `c` pasa a un hilo del kernel.
+                    loaded[c] = 0;
+                }
+                2 => {
+                    // Desmapeo en `root` desde `c`: o la tiene cargada, o no
+                    // está cargada en ningún lado.
+                    kani::assume(loaded[1 - c] != root);
+                    let here = loaded[c] == root;
+                    for i in 0..CPUS {
+                        for s in 0..SLOTS {
+                            // `invlpg` limpió el identificador cargado del
+                            // kernel en `c`; todo lo demás de `root` queda viejo.
+                            let cleaned = here && i == c && a[c].roots[s] == root;
+                            if kernel[i][s].root == root && !cleaned {
+                                kernel[i][s].fresh = false;
+                            }
+                            if user[i][s].root == root {
+                                user[i][s].fresh = false;
+                            }
+                        }
+                    }
+                    invalidate_all(&mut a, c, here, root);
+                }
+                _ => {
+                    // Sus tablas se liberan (la cell terminó: no corre).
+                    kani::assume(loaded[0] != root && loaded[1] != root);
+                    forget_all(&mut a, root);
+                    for i in 0..CPUS {
+                        for s in 0..SLOTS {
+                            if kernel[i][s].root == root {
+                                kernel[i][s].fresh = false;
+                            }
+                            if user[i][s].root == root {
+                                user[i][s].fresh = false;
+                            }
                         }
                     }
                 }

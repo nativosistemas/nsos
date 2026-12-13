@@ -31,6 +31,10 @@ const TESTS: &[Test] = &[
     ("scheduler: apropiación entre 3 hilos", preemption),
     ("scheduler: yield alterna hilos", yield_alternates),
     ("scheduler: 50 hilos terminan y se liberan", many_threads),
+    (
+        "smp: los hilos corren también en otros núcleos",
+        smp_threads,
+    ),
     ("ipc: extremo en su propia cola se libera", ipc_self_loop),
     ("ipc: ciclo de dos canales se libera", ipc_two_cycle),
     ("ipc: extremo alcanzable no se libera", ipc_reachable_kept),
@@ -429,7 +433,7 @@ fn breakpoint() -> Result<(), &'static str> {
 fn wait_ticks(n: u64) {
     let target = time::ticks() + n;
     while time::ticks() < target {
-        cpu::wait_for_interrupt();
+        crate::smp::idle();
     }
 }
 
@@ -507,13 +511,47 @@ fn many_threads() -> Result<(), &'static str> {
     }
     sched::wait_all();
     check(done.load(Ordering::Relaxed) == 50, "no corrieron todos")?;
-    // Forzar un cambio más para liberar el último zombie.
-    crate::arch::yield_now();
+    // Unos ticks para que cada núcleo pase por el scheduler y libere su
+    // último zombie (con varios núcleos, el de otro lo libera ese).
+    wait_ticks(3);
     let (used1, _) = mm::heap::usage();
     // Tolerancia: crecimiento de las colas internas del scheduler.
     check(
         used1 <= used0 + 4096,
         "las pilas de los hilos muertos no se liberaron",
+    )
+}
+
+/// Con varios núcleos, los hilos del kernel corren también en los
+/// secundarios (de a uno: mientras corren tienen el lock grande) y el
+/// scheduler no pierde ninguno. Cada hilo espera soltando el lock
+/// (`smp::idle`), así otro núcleo puede tomar los demás.
+fn smp_threads() -> Result<(), &'static str> {
+    if crate::smp::online() < 2 {
+        kprint!("(un solo núcleo) ");
+        return Ok(());
+    }
+    const N: u64 = 8;
+    let others = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicU64::new(0));
+    let end = time::now_ns() + 3_000_000_000;
+    for _ in 0..N {
+        let (o, d) = (others.clone(), done.clone());
+        sched::spawn("smp", move || {
+            while o.load(Ordering::Relaxed) == 0 && time::now_ns() < end {
+                if crate::smp::cpu() != 0 {
+                    o.fetch_add(1, Ordering::Relaxed);
+                }
+                crate::smp::idle();
+            }
+            d.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    sched::wait_all();
+    check(done.load(Ordering::Relaxed) == N, "no terminaron todos")?;
+    check(
+        others.load(Ordering::Relaxed) > 0,
+        "ningún hilo corrió en otro núcleo",
     )
 }
 
@@ -1071,6 +1109,16 @@ pub fn run_cells() -> bool {
             "KPTI: las cells corren con su raíz de usuario",
             entries > 0 && wrong == 0,
         );
+    }
+    // SMP: con varios núcleos, las cells corrieron en más de uno.
+    if crate::smp::online() > 1 {
+        let n = sched::cpus_with_cells();
+        kprintln!(
+            "ktest: SMP: {} núcleos, cells en {}",
+            crate::smp::online(),
+            n
+        );
+        check("SMP: las cells corrieron en más de un núcleo", n > 1);
     }
     check(
         "las cuotas volvieron enteras a la cuenta del kernel",

@@ -26,6 +26,7 @@ conecta con el modelo mediante **tests derivados del modelo** (ver abajo).
 | `Nsos/ContractId.lean` | El contrato de cada canal (`Sys.contract`) no cambia. |
 | `Nsos/Quota.lean` | Cuotas de memoria por supervisor: cada cell gasta solo su cuota, `cell_spawn` le pasa parte de la suya a la hija y al morir vuelve al supervisor (modelo antes del código). |
 | `Nsos/Cpu.lean` | Reservas de CPU: con las reservas sumando como mucho el período, un scheduler que le da la CPU primero a quien tiene reserva le cumple la suya a cada cell (modelo antes del código). El *handoff* de `channel_call` respeta esa regla (`tick_pick`). |
+| `Nsos/Smp.lean` | SMP con lock grande: un núcleo elige hilos solo con el lock y lo suelta solo sobre la pila del hilo actual (después de cambiar de pila al volver a una cell); así dos núcleos nunca usan la pila del mismo hilo (modelo antes del código). |
 | `Nsos/Clock.lean` | El reloj fino es un derecho: sin la capacidad `Clock`, `clock_monotonic` da múltiplos de 1 ms, monótonos y sin perder granos enteros; el valor fino solo sale con un `Clock` con `READ`. |
 | `Nsos/Iommu.lean` | IOMMU: un dispositivo solo hace DMA a los objetos que el kernel creó para él, también con la IOTLB y al soltar objetos (modelo antes del código; lo implementan VT-d en x86_64 y SMMUv3 en ARM64). |
 | `Nsos/IntRemap.lean` | Remapeo de interrupciones: solo el IOAPIC dispara interrupciones, con los vectores de sus líneas (modelo antes del código). |
@@ -310,6 +311,19 @@ sin reserva habiendo otra con reserva lista, no descontarle la unidad a
 quien corrió, y dejar la CPU sin dar a nadie con reserva habiendo alguno
 listo. Darle la CPU al destino del handoff sin mirar su reserva rompe
 `tick_pick`.
+
+SMP (`Nsos/Smp.lean`, antes del código):
+
+* `SmpModel.stacks_exclusive`: dos núcleos nunca están sobre la pila de
+  kernel del mismo hilo, con el lock grande del kernel y las rutas de
+  entrada y salida tal como las hace el código (el stub de entrada pasa a
+  la pila del hilo actual antes de tomar el lock; el lock se suelta después
+  de cambiar de pila).
+* `SmpModel.ready_free`: un hilo de la cola de listos no lo está usando
+  ningún núcleo salvo el que tiene el lock.
+
+Mutaciones que rompen `inv_step`: soltar el lock antes de cambiar de pila
+(sacar la condición de `release`), y elegir un hilo sin el lock.
 
 Reloj (`Nsos/Clock.lean`, junto con el código):
 

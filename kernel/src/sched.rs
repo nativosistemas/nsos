@@ -23,12 +23,20 @@
 //! su pila de kernel; el hilo de arranque (`kmain`) se convierte en el hilo
 //! *idle*, que solo corre cuando la cola está vacía.
 //!
+//! Con varios núcleos (`crate::smp`) la cola de listos es una sola y cada
+//! núcleo tiene su hilo actual, su *idle*, su zombie y su reloj de cobro
+//! ([`PerCpu`]). Todo corre con el lock grande del kernel, así que el
+//! scheduler no tiene más exclusión que la que ya tenía. Un hilo despertado
+//! lo toma el primer núcleo que pase por el scheduler (el suyo con el
+//! *handoff*; uno ocioso, en su próximo tick).
+//!
 //! Un hilo puede pertenecer a una cell: entonces corre en anillo 3 con el
 //! espacio de direcciones de la cell, y al cambiar a él se cargan su CR3 y
 //! su pila de kernel (TSS y `syscall`).
 
 use crate::arch::TrapFrame;
 use crate::cell::Cell;
+use crate::smp::MAX_CPUS;
 use crate::sync::IrqSpinLock;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -73,21 +81,41 @@ struct Thread {
 // (bajo su lock) lo lee o escribe.
 unsafe impl Send for Thread {}
 
-struct Scheduler {
-    threads: Vec<Thread>,
-    ready: VecDeque<ThreadId>,
+/// Lo de cada núcleo.
+struct PerCpu {
+    /// ¿Ya se sumó al scheduler?
+    online: bool,
     current: ThreadId,
     idle: ThreadId,
     /// Hilo muerto cuya pila aún no se puede liberar (podríamos estar en ella).
     zombie: Option<Thread>,
+    /// Cuándo empezó a correr el hilo actual (para cobrarle su tiempo).
+    since_ns: u64,
+    /// ¿Corrió alguna vez un hilo de una cell en este núcleo?
+    ran_cell: bool,
+}
+
+impl PerCpu {
+    const OFF: PerCpu = PerCpu {
+        online: false,
+        current: 0,
+        idle: 0,
+        zombie: None,
+        since_ns: 0,
+        ran_cell: false,
+    };
+}
+
+struct Scheduler {
+    threads: Vec<Thread>,
+    ready: VecDeque<ThreadId>,
+    cpus: [PerCpu; MAX_CPUS],
     next_id: ThreadId,
     switches: u64,
     /// Plazos de `wait`: `(instante en ns, hilo)`. Se despierta al hilo al
     /// vencer (ver [`wake_at`]). Puede quedar alguno de un hilo que ya volvió:
     /// un despertar de más es inofensivo porque toda espera vuelve a mirar.
     timers: Vec<(u64, ThreadId)>,
-    /// Cuándo empezó a correr el hilo actual (para cobrarle su tiempo).
-    since_ns: u64,
     /// Handoff armado: `(quien lo armó, destino)`. El destino es el primer
     /// hilo que despierta quien lo armó (ver [`handoff_arm`]).
     handoff: Option<(ThreadId, Option<ThreadId>)>,
@@ -98,6 +126,21 @@ struct Scheduler {
 impl Scheduler {
     fn find(&mut self, id: ThreadId) -> Option<&mut Thread> {
         self.threads.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Lo del núcleo actual.
+    fn here(&mut self) -> &mut PerCpu {
+        &mut self.cpus[crate::smp::cpu()]
+    }
+
+    /// Hilo actual del núcleo actual.
+    fn current(&self) -> ThreadId {
+        self.cpus[crate::smp::cpu()].current
+    }
+
+    /// ¿Es `id` el hilo actual de algún núcleo?
+    fn running(&self, id: ThreadId) -> bool {
+        self.cpus.iter().any(|c| c.online && c.current == id)
     }
 }
 
@@ -115,19 +158,58 @@ pub fn init() {
         kstack_top: 0,
         daemon: true,
     };
+    let mut cpus = [const { PerCpu::OFF }; MAX_CPUS];
+    cpus[0] = PerCpu {
+        online: true,
+        since_ns: crate::arch::time::now_ns(),
+        ..PerCpu::OFF
+    };
     *SCHED.lock() = Some(Scheduler {
         threads: vec![idle],
         ready: VecDeque::new(),
-        current: 0,
-        idle: 0,
-        zombie: None,
+        cpus,
         next_id: 1,
         switches: 0,
         timers: Vec::new(),
-        since_ns: crate::arch::time::now_ns(),
         handoff: None,
         handoffs: 0,
     });
+}
+
+/// Suma el núcleo `cpu` al scheduler: el contexto actual (su arranque)
+/// pasa a ser su hilo *idle*.
+pub fn add_cpu(cpu: usize) {
+    let mut g = SCHED.lock();
+    let s = g.as_mut().expect("scheduler sin inicializar");
+    let id = s.next_id;
+    s.next_id += 1;
+    s.threads.push(Thread {
+        id,
+        name: "idle",
+        _stack: None,
+        frame: core::ptr::null_mut(),
+        state: State::Running,
+        cell: None,
+        kstack_top: 0,
+        daemon: true,
+    });
+    s.cpus[cpu] = PerCpu {
+        online: true,
+        current: id,
+        idle: id,
+        zombie: None,
+        since_ns: crate::arch::time::now_ns(),
+        ran_cell: false,
+    };
+}
+
+/// Núcleos en los que corrió alguna vez el hilo de una cell.
+pub fn cpus_with_cells() -> usize {
+    SCHED
+        .lock()
+        .as_ref()
+        .map(|s| s.cpus.iter().filter(|c| c.ran_cell).count())
+        .unwrap_or(0)
 }
 
 extern "C" fn thread_trampoline(closure: *mut Box<dyn FnOnce() + Send>) -> ! {
@@ -193,8 +275,8 @@ pub fn exit() -> ! {
     {
         let mut g = SCHED.lock();
         let s = g.as_mut().expect("scheduler sin inicializar");
-        let cur = s.current;
-        assert_ne!(cur, s.idle, "el hilo idle no puede terminar");
+        let cur = s.current();
+        assert_ne!(cur, s.here().idle, "el hilo idle no puede terminar");
         s.find(cur).unwrap().state = State::Dead;
     }
     crate::arch::yield_now();
@@ -207,14 +289,14 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
     let mut g = SCHED.lock();
     let Some(s) = g.as_mut() else { return frame };
 
-    // Ya estamos en la pila del hilo actual: la del zombie anterior se puede
-    // liberar sin riesgo.
-    s.zombie = None;
+    // Ya estamos en la pila del hilo actual: la del zombie anterior de este
+    // núcleo se puede liberar sin riesgo.
+    s.here().zombie = None;
 
-    let cur_id = s.current;
-    let idle = s.idle;
+    let cur_id = s.current();
+    let idle = s.here().idle;
     let now = crate::arch::time::now_ns();
-    let ran = now.saturating_sub(s.since_ns);
+    let ran = now.saturating_sub(s.here().since_ns);
     {
         let cur = s.find(cur_id).expect("hilo actual inexistente");
         cur.frame = frame;
@@ -233,11 +315,13 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
         while i < s.timers.len() {
             if s.timers[i].0 <= now {
                 let (_, id) = s.timers.swap_remove(i);
+                let running = s.running(id);
                 if let Some(t) = s.threads.iter_mut().find(|t| t.id == id) {
                     if t.state == State::Blocked {
                         t.state = State::Ready;
-                        // El actual vuelve a la cola más abajo.
-                        if id != cur_id {
+                        // El actual vuelve a la cola más abajo (y el de otro
+                        // núcleo, cuando ese núcleo pase por acá).
+                        if !running {
                             s.ready.push_back(id);
                         }
                     }
@@ -287,15 +371,28 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
     };
     if cur_state == State::Dead {
         let pos = s.threads.iter().position(|t| t.id == cur_id).unwrap();
-        s.zombie = Some(s.threads.swap_remove(pos));
+        s.here().zombie = Some(s.threads.swap_remove(pos));
     }
     if next_id != cur_id {
         s.switches += 1;
     }
-    s.current = next_id;
-    s.since_ns = now;
-    let next = s.find(next_id).expect("hilo listo inexistente");
+    let here = s.here();
+    here.current = next_id;
+    here.since_ns = now;
+    let next = s
+        .threads
+        .iter_mut()
+        .find(|t| t.id == next_id)
+        .expect("hilo listo inexistente");
     next.state = State::Running;
+    if next.cell.is_some() {
+        s.cpus[crate::smp::cpu()].ran_cell = true;
+    }
+    let next = s
+        .threads
+        .iter_mut()
+        .find(|t| t.id == next_id)
+        .expect("hilo listo inexistente");
     match &next.cell {
         Some(c) => {
             crate::arch::set_kernel_stack(next.kstack_top);
@@ -315,7 +412,7 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
 pub fn block_current() {
     let mut g = SCHED.lock();
     let s = g.as_mut().expect("scheduler sin inicializar");
-    let cur = s.current;
+    let cur = s.current();
     s.find(cur).unwrap().state = State::Blocked;
 }
 
@@ -323,16 +420,19 @@ pub fn block_current() {
 pub fn wake(id: ThreadId) {
     let mut g = SCHED.lock();
     let Some(s) = g.as_mut() else { return };
-    let current = s.current;
+    let current = s.current();
     // El primer hilo que despierta quien armó un handoff es su destino.
     if let Some((from, to @ None)) = &mut s.handoff {
         if *from == current && id != current {
             *to = Some(id);
         }
     }
+    let running = s.running(id);
     if let Some(t) = s.find(id) {
         if t.state == State::Blocked {
-            if id == current {
+            // Un hilo que se marcó bloqueado pero todavía no cedió su núcleo
+            // sigue corriendo.
+            if running {
                 t.state = State::Running;
             } else {
                 t.state = State::Ready;
@@ -350,14 +450,14 @@ pub fn wake(id: ThreadId) {
 pub fn handoff_arm() {
     let mut g = SCHED.lock();
     let Some(s) = g.as_mut() else { return };
-    s.handoff = Some((s.current, None));
+    s.handoff = Some((s.current(), None));
 }
 
 /// Descarta el handoff del hilo actual, si sigue armado.
 pub fn handoff_disarm() {
     let mut g = SCHED.lock();
     let Some(s) = g.as_mut() else { return };
-    if s.handoff.is_some_and(|(from, _)| from == s.current) {
+    if s.handoff.is_some_and(|(from, _)| from == s.current()) {
         s.handoff = None;
     }
 }
@@ -372,7 +472,7 @@ pub fn handoffs() -> u64 {
 pub fn wake_at(deadline_ns: u64) {
     let mut g = SCHED.lock();
     let s = g.as_mut().expect("scheduler sin inicializar");
-    let cur = s.current;
+    let cur = s.current();
     s.timers.retain(|&(_, t)| t != cur);
     s.timers.push((deadline_ns, cur));
 }
@@ -381,7 +481,7 @@ pub fn wake_at(deadline_ns: u64) {
 pub fn cancel_wake_at() {
     let mut g = SCHED.lock();
     let Some(s) = g.as_mut() else { return };
-    let cur = s.current;
+    let cur = s.current();
     s.timers.retain(|&(_, t)| t != cur);
 }
 
@@ -393,7 +493,7 @@ pub fn current_and_account() -> (ThreadId, Option<Arc<crate::quota::Account>>) {
     let Some(s) = g.as_mut() else {
         return (0, None);
     };
-    let cur = s.current;
+    let cur = s.current();
     let account = s
         .find(cur)
         .and_then(|t| t.cell.as_ref())
@@ -405,7 +505,7 @@ pub fn current_and_account() -> (ThreadId, Option<Arc<crate::quota::Account>>) {
 pub fn current_cell() -> Option<Arc<Cell>> {
     let mut g = SCHED.lock();
     let s = g.as_mut()?;
-    let cur = s.current;
+    let cur = s.current();
     s.find(cur).and_then(|t| t.cell.clone())
 }
 
@@ -414,7 +514,7 @@ pub fn exit_from_trap(frame: *mut TrapFrame) -> *mut TrapFrame {
     {
         let mut g = SCHED.lock();
         let s = g.as_mut().expect("scheduler sin inicializar");
-        let cur = s.current;
+        let cur = s.current();
         s.find(cur).unwrap().state = State::Dead;
     }
     schedule(frame)
@@ -446,12 +546,13 @@ pub fn switches() -> u64 {
 
 /// Id del hilo actual.
 pub fn current() -> ThreadId {
-    SCHED.lock().as_ref().map(|s| s.current).unwrap_or(0)
+    SCHED.lock().as_ref().map(|s| s.current()).unwrap_or(0)
 }
 
-/// Desde el hilo idle: espera (con `hlt`) a que no quede ningún otro hilo.
+/// Desde el hilo idle: espera (con `hlt`, soltando el lock grande) a que no
+/// quede ningún otro hilo.
 pub fn wait_all() {
     while live_threads() > 0 {
-        crate::arch::cpu::wait_for_interrupt();
+        crate::smp::idle();
     }
 }

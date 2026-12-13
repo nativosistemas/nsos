@@ -290,6 +290,27 @@ pub fn harden() {
     super::kpti::enable_pcid();
 }
 
+/// Lo mismo que [`harden`] en un núcleo secundario: las mismas protecciones
+/// que el BSP (los núcleos de un sistema son iguales).
+pub fn harden_ap() {
+    use super::cpu;
+    use core::sync::atomic::Ordering;
+    let mut cr4 = cpu::read_cr4() | (1 << 2);
+    if SMEP.load(Ordering::Relaxed) {
+        cr4 |= 1 << 20;
+    }
+    if SMAP.load(Ordering::Relaxed) {
+        cr4 |= 1 << 21;
+    }
+    if super::kpti::pcid() {
+        cr4 |= 1 << 17;
+    }
+    // SAFETY: las mismas que en `harden`, que ya las verificó con CPUID en el
+    // BSP; PCID con la raíz del kernel cargada sin identificador
+    // (`ap_entry`).
+    unsafe { cpu::write_cr4(cr4) };
+}
+
 /// Protecciones de la CPU contra el kernel tocando páginas de cells:
 /// (no ejecutar, no leer ni escribir) = (SMEP, SMAP).
 pub fn protections() -> [(&'static str, bool); 2] {

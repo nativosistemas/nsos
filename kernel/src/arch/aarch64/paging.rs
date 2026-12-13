@@ -268,6 +268,13 @@ mod sctlr {
     pub const SPAN: u64 = 1 << 23;
 }
 
+/// Lo que carga un núcleo secundario al arrancar, antes de tocar su pila
+/// (las tablas de Limine no mapean el heap): `MAIR_EL1`, `TCR_EL1`,
+/// `TTBR0_EL1`, `TTBR1_EL1` y `SCTLR_EL1`, como quedan en el BSP después de
+/// [`install`]. Lo usa `super::ap_entry`.
+#[no_mangle]
+static NSOS_AP_MMU: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// Activa el espacio del kernel por primera vez: atributos de memoria,
 /// control de traducción y W^X por hardware.
 ///
@@ -291,6 +298,12 @@ pub unsafe fn install(space: &AddressSpace) {
     let empty = crate::mm::pmm::alloc_frame().expect("sin marcos para la tabla vacía");
     EMPTY_ROOT.store(empty, Ordering::Relaxed);
     KERNEL_ROOT.store(space.root(), Ordering::Relaxed);
+    for (slot, v) in NSOS_AP_MMU
+        .iter()
+        .zip([arm::MAIR, t, empty, space.root(), s])
+    {
+        slot.store(v, Ordering::Relaxed);
+    }
     // SAFETY: MAIR solo agrega el índice de dispositivo (el 0 sigue siendo
     // memoria normal write-back, como lo dejó Limine); TCR conserva tamaño y
     // granulo; las nuevas tablas mapean lo que está en uso (delegado al
@@ -334,6 +347,14 @@ pub fn harden() {
         unsafe { asm!(".inst 0xd500419f", options(nomem, nostack)) };
     }
     PAN.store(pan, Ordering::Relaxed);
+}
+
+/// Lo mismo que [`harden`] en un núcleo secundario.
+pub fn harden_ap() {
+    if PAN.load(Ordering::Relaxed) {
+        // SAFETY: como en `harden` (el BSP ya vio que la CPU tiene PAN).
+        unsafe { asm!(".inst 0xd500419f", options(nomem, nostack)) };
+    }
 }
 
 /// ¿Está activo PAN?

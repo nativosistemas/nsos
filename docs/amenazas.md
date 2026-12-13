@@ -97,8 +97,10 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    cell lee el contador de la CPU (ver la tabla de arriba). Lo que queda:
    el reloj grueso no impide medir, solo lo hace más lento. Una cell puede
    contar vueltas de un bucle entre dos cambios de grano y calibrar así su
-   propio reloj; con dos hilos (cuando haya SMP) uno puede contar mientras
-   el otro mide. Los plazos de `wait` y de `channel_call` se cumplen con
+   propio reloj; con SMP, dos cells de un mismo dueño en dos núcleos
+   pueden hacer que una cuente mientras la otra mide, y dos cells en
+   núcleos vecinos comparten cachés (L2/L3), un canal más que con un
+   núcleo solo. Los plazos de `wait` y de `channel_call` se cumplen con
    resolución del timer del kernel, así que despertarse a tiempo también
    da información. No hay ruido (*jitter*) en el reloj grueso.
 2. **DMA de los dispositivos.** *Resuelto en x86_64 con VT-d*: cada
@@ -200,9 +202,19 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    Pi 4 se suma el firmware UEFI de pftf, también de confianza:
    `build-rpi4.sh` fija la versión y compara el SHA-256 si se le da
    (`RPI4_UEFI_SHA256`); si no, lo imprime.
-9. **Un solo núcleo.** Varias invariantes (syscalls con interrupciones
-   apagadas, la pila de kernel en una variable global) asumen un CPU. Con
-   SMP hay que revisarlas antes de prender el segundo núcleo.
+9. **Varios núcleos con un lock grande.** El kernel corre en un núcleo a
+   la vez (`kernel/src/smp.rs`), así que las invariantes de un núcleo
+   siguen valiendo; lo que es por núcleo (pila de entrada y variables de
+   KPTI, TSS, lugares de PCID) vive en la página de cada uno. Lo que
+   queda: (a) una cell que hace muchas syscalls frena al kernel en los
+   demás núcleos (negación de servicio leve, acotada por las cuotas);
+   (b) un hilo despertado espera al próximo tick de un núcleo libre, y
+   `kill` sobre una cell que corre en otro núcleo surte efecto en su
+   próxima entrada al kernel o su próximo tick (a lo sumo una porción de
+   tiempo); (c) el kernel supone que el contador de tiempo (TSC o el
+   generic timer) está sincronizado entre núcleos, y en una máquina
+   donde no lo esté los plazos se miden mal; (d) las interrupciones de
+   dispositivos van todas al núcleo 0. `nosmp` arranca con uno solo.
 10. **ARM64 sin PAN (Raspberry Pi 4).** El Cortex-A72 es ARMv8.0: no tiene
    PAN, así que, como en un x86 sin SMAP, la CPU no impide que un bug del
    kernel lea o escriba una página de cell directamente. El diseño no lo

@@ -1,7 +1,7 @@
 //! APIC local, PIC legado y calibración con el PIT.
 //!
 //! Se deshabilita el 8259 (todas sus líneas enmascaradas) y se usa el timer
-//! del APIC local en modo periódico para el scheduler. La frecuencia del timer
+//! del APIC local en modo periódico para el scheduler, uno por núcleo. La frecuencia del timer
 //! (y de paso la del TSC) se mide contra el canal 2 del PIT.
 //!
 //! # Invariantes (`unsafe`)
@@ -30,6 +30,8 @@ const REG_TIMER_DIV: usize = 0x3E0;
 static BASE: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Cuenta inicial del timer (lo calibra el BSP; la usan todos los núcleos).
+static PER_TICK: AtomicU64 = AtomicU64::new(0);
 
 fn read(reg: usize) -> u32 {
     // SAFETY: ver invariantes del módulo.
@@ -109,8 +111,23 @@ pub fn init(hz: u32) {
     TSC_HZ.store(tsc * 100, Ordering::Relaxed);
 
     let per_tick = ((elapsed as u64 * 100) / hz as u64).max(1) as u32;
+    PER_TICK.store(per_tick as u64, Ordering::Relaxed);
+    start_timer();
+}
+
+/// Arranca el timer periódico del núcleo actual.
+fn start_timer() {
+    write(REG_TIMER_DIV, 0x3);
     write(REG_LVT_TIMER, TIMER_VECTOR as u32 | (1 << 17)); // periódico
-    write(REG_TIMER_INIT, per_tick);
+    write(REG_TIMER_INIT, PER_TICK.load(Ordering::Relaxed) as u32);
+}
+
+/// Prepara el APIC local de un núcleo secundario (después de [`init`] en el
+/// BSP): lo habilita y arranca su timer, con la misma frecuencia (los APIC
+/// locales de un mismo sistema van al mismo reloj).
+pub fn init_ap() {
+    write(REG_SVR, 0x100 | SPURIOUS_VECTOR as u32);
+    start_timer();
 }
 
 /// Fin de interrupción.
@@ -124,12 +141,15 @@ pub fn id() -> u32 {
     read(REG_ID) >> 24
 }
 
-/// Llamado por el handler del timer.
+/// Llamado por el handler del timer. Cuenta solo los del BSP: cada núcleo
+/// tiene su timer, pero los ticks miden el tiempo.
 pub fn on_tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    if super::gdt::cpu_index() == 0 {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-/// Interrupciones de timer desde el arranque.
+/// Interrupciones de timer del BSP desde el arranque.
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }

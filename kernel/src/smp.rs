@@ -1,0 +1,185 @@
+//! Varios núcleos (SMP) con un lock grande del kernel.
+//!
+//! Limine deja los núcleos secundarios esperando (`limine::MP`); [`start`]
+//! los arranca con una pila propia cada uno. Cada núcleo tiene su hilo
+//! *idle*, su timer y su lugar en el scheduler (`sched`), y corre las cells
+//! en paralelo con los demás.
+//!
+//! El kernel en sí corre en un núcleo a la vez: el **lock grande**
+//! ([`enter`]) se toma al entrar al kernel (toda interrupción, excepción o
+//! syscall) y se suelta solo en dos lugares, siempre sobre la pila del hilo
+//! actual del núcleo:
+//!
+//! * al volver a una cell, en la ruta de salida de cada arquitectura,
+//!   **después** de pasar a la pila del hilo elegido ([`nsos_smp_leave`]);
+//! * en el hilo *idle*, justo antes de detener el núcleo ([`idle`]).
+//!
+//! Así, con el lock, el kernel es monoprocesador: las invariantes de un solo
+//! núcleo (las estructuras sin lock propio, las interrupciones apagadas como
+//! exclusión) siguen valiendo. Y un hilo que el scheduler deja en la cola no
+//! lo puede tomar otro núcleo mientras este todavía corre sobre su pila.
+//! Modelo y demostración: `verification/lean/Nsos/Smp.lean`
+//! (`stacks_exclusive`).
+//!
+//! Los hilos del kernel no corren en paralelo entre sí (tienen el lock
+//! mientras corren); las cells sí.
+//!
+//! # Invariantes
+//! - El lock es del núcleo, no del hilo: un hilo del kernel que cambia de
+//!   núcleo lo encuentra tomado por el nuevo.
+//! - Nada que corre sin el lock toca estructuras compartidas: los stubs de
+//!   entrada solo usan las del propio núcleo y la pila del hilo actual, y el
+//!   arranque de un secundario solo las de su núcleo hasta tomar el lock.
+
+use crate::boot::limine;
+use crate::kprintln;
+use alloc::vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Núcleos que maneja el kernel como máximo (los demás quedan detenidos).
+pub const MAX_CPUS: usize = 8;
+
+/// Pila de cada hilo *idle* de un núcleo secundario.
+const IDLE_STACK: usize = 64 * 1024;
+
+const NONE: usize = usize::MAX;
+
+/// Lock grande: un ticket lock (los núcleos lo reciben en orden) con dueño
+/// (para saber si el núcleo que entra ya lo tiene).
+struct Bkl {
+    next: AtomicUsize,
+    serving: AtomicUsize,
+    owner: AtomicUsize,
+}
+
+/// Al arrancar lo tiene el núcleo 0, el único que corre.
+static BKL: Bkl = Bkl {
+    next: AtomicUsize::new(1),
+    serving: AtomicUsize::new(0),
+    owner: AtomicUsize::new(0),
+};
+
+/// Núcleos en marcha.
+static ONLINE: AtomicUsize = AtomicUsize::new(1);
+
+/// Índice del núcleo actual (0 = el de arranque).
+pub fn cpu() -> usize {
+    crate::arch::cpu_index()
+}
+
+/// Núcleos en marcha.
+pub fn online() -> usize {
+    ONLINE.load(Ordering::Acquire)
+}
+
+/// Toma el lock grande si este núcleo no lo tiene. Se llama al entrar al
+/// kernel, con interrupciones apagadas.
+pub fn enter() {
+    let me = cpu();
+    if BKL.owner.load(Ordering::Relaxed) == me {
+        return;
+    }
+    let ticket = BKL.next.fetch_add(1, Ordering::Relaxed);
+    while BKL.serving.load(Ordering::Acquire) != ticket {
+        core::hint::spin_loop();
+    }
+    BKL.owner.store(me, Ordering::Relaxed);
+}
+
+/// Suelta el lock grande (lo tiene este núcleo).
+fn release() {
+    debug_assert_eq!(BKL.owner.load(Ordering::Relaxed), cpu());
+    BKL.owner.store(NONE, Ordering::Relaxed);
+    BKL.serving.fetch_add(1, Ordering::Release);
+}
+
+/// Ruta de salida hacia una cell: ya sobre la pila del hilo elegido, suelta
+/// el lock. La llaman los stubs de cada arquitectura.
+#[no_mangle]
+extern "C" fn nsos_smp_leave() {
+    release();
+}
+
+/// Detiene el núcleo hasta la próxima interrupción, soltando el lock
+/// mientras tanto. Vuelve con el lock tomado (lo toma la ruta de la
+/// interrupción que lo despertó). Solo desde el hilo *idle* o desde código
+/// del kernel que espera algo (los tests): sobre la pila del hilo actual.
+pub fn idle() {
+    crate::arch::cpu::disable_interrupts();
+    release();
+    // La interrupción que despierta al núcleo toma el lock.
+    crate::arch::cpu::wait_for_interrupt();
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    // Si no llegó ninguna (un despertar espurio), tomarlo de nuevo.
+    crate::arch::cpu::disable_interrupts();
+    enter();
+    crate::arch::cpu::enable_interrupts();
+}
+
+/// Lo que recibe un núcleo secundario al arrancar.
+#[repr(C)]
+pub struct ApStart {
+    /// Índice del núcleo.
+    pub index: usize,
+    /// Tope de su pila (la del hilo *idle*).
+    pub stack_top: u64,
+}
+
+/// Arranca los núcleos secundarios (con el lock tomado por el de arranque,
+/// después de `sched::init`). Cada uno se prepara solo y espera el lock para
+/// sumarse al scheduler.
+pub fn start(enabled: bool) {
+    let Some(mp) = limine::MP.response() else {
+        kprintln!("smp: el bootloader no informa los núcleos; se usa uno");
+        return;
+    };
+    let total = mp.secondaries().count() + 1;
+    if !enabled {
+        kprintln!("smp: {} núcleos, se usa uno (`nosmp`)", total);
+        return;
+    }
+    let mut started = 0;
+    for info in mp.secondaries().take(MAX_CPUS - 1) {
+        let index = started + 1;
+        let stack = vec![0u8; IDLE_STACK].leak();
+        let top = (stack.as_ptr() as u64 + IDLE_STACK as u64) & !0xF;
+        let st = alloc::boxed::Box::leak(alloc::boxed::Box::new(ApStart {
+            index,
+            stack_top: top,
+        }));
+        // SAFETY: `ap_entry` es la entrada que espera Limine para un núcleo
+        // secundario, y cada núcleo se arranca una vez.
+        unsafe { info.start(crate::arch::ap_entry(), st as *const ApStart as u64) };
+        started += 1;
+    }
+    // Esperar (hasta 1 s) que se preparen: no necesitan el lock para eso.
+    let t0 = crate::arch::time::now_ns();
+    while online() < started + 1 && crate::arch::time::now_ns() - t0 < 1_000_000_000 {
+        core::hint::spin_loop();
+    }
+    kprintln!(
+        "smp: {} de {} núcleos en marcha{}",
+        online(),
+        total,
+        if total > MAX_CPUS {
+            " (el resto queda detenido)"
+        } else {
+            ""
+        }
+    );
+}
+
+/// Sigue la entrada de un núcleo secundario (`arch::ap_entry`), ya en su
+/// pila: prepara la CPU, toma el lock, se suma al scheduler y queda como
+/// su hilo *idle*.
+pub extern "C" fn ap_main(start: &'static ApStart) -> ! {
+    crate::arch::init_ap(start.index);
+    ONLINE.fetch_add(1, Ordering::AcqRel);
+    enter();
+    crate::sched::add_cpu(start.index);
+    crate::arch::time::init_ap();
+    crate::arch::cpu::enable_interrupts();
+    loop {
+        idle();
+    }
+}

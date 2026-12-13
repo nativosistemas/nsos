@@ -32,10 +32,16 @@ nsos_entry:
 "#
 );
 
-/// Inicialización temprana de la CPU: vectores de excepción, FP/SIMD
-/// deshabilitado (kernel y cells son `softfloat`) y timers fuera del
+/// Inicialización temprana de la CPU (el BSP, núcleo 0): vectores de
+/// excepción, FP/SIMD deshabilitado (kernel y cells son `softfloat`) y timers fuera del
 /// alcance de EL0. Las interrupciones siguen enmascaradas.
 pub fn init_cpu() {
+    set_cpu_index(0);
+    init_cpu_regs();
+}
+
+/// Vectores de excepción, FP/SIMD y timers (de cada núcleo).
+fn init_cpu_regs() {
     trap::init();
     // SAFETY: CPACR_EL1.FPEN = 0 hace que cualquier instrucción FP/SIMD
     // falle (nadie las usa); CNTKCTL_EL1 = 0 impide que EL0 lea o programe
@@ -50,6 +56,86 @@ pub fn init_cpu() {
             options(nomem, nostack)
         )
     };
+}
+
+/// Anota el índice del núcleo en `TPIDR_EL1` (EL0 no lo ve).
+fn set_cpu_index(index: usize) {
+    // SAFETY: `TPIDR_EL1` es un registro libre para el sistema operativo.
+    unsafe { asm!("msr tpidr_el1, {}", in(reg) index, options(nomem, nostack)) };
+}
+
+/// Índice del núcleo actual (`crate::smp`), de `TPIDR_EL1`.
+#[inline]
+pub fn cpu_index() -> usize {
+    let v: usize;
+    // SAFETY: lectura de un registro sin efectos.
+    unsafe { asm!("mrs {}, tpidr_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+// Entrada de un núcleo secundario (Limine: `x0` = su `limine_mp_info`, en
+// el HHDM, con las tablas y los registros del MMU de Limine). Lee el
+// argumento (`smp::ApStart`), carga el MMU como el BSP
+// (`paging::NSOS_AP_MMU`), pasa a su pila y sigue en `smp::ap_main`.
+global_asm!(
+    r#"
+.section .text
+.global nsos_ap_entry
+nsos_ap_entry:
+    msr daifset, #0xf
+    ldr x0, [x0, #{extra}]
+    adrp x9, NSOS_AP_MMU
+    add x9, x9, :lo12:NSOS_AP_MMU
+    ldp x10, x11, [x9]
+    msr mair_el1, x10
+    msr tcr_el1, x11
+    isb
+    ldp x10, x11, [x9, #16]
+    dsb ish
+    msr ttbr0_el1, x10
+    msr ttbr1_el1, x11
+    isb
+    tlbi vmalle1
+    dsb nsh
+    isb
+    ldr x10, [x9, #32]
+    msr sctlr_el1, x10
+    isb
+    tlbi vmalle1
+    dsb nsh
+    isb
+    msr spsel, #1
+    ldr x10, [x0, #8]
+    mov sp, x10
+    mov x29, xzr
+    mov x30, xzr
+    bl {main}
+1:
+    wfe
+    b 1b
+"#,
+    extra = const crate::boot::limine::MP_EXTRA_ARGUMENT,
+    main = sym crate::smp::ap_main,
+);
+
+extern "C" {
+    fn nsos_ap_entry();
+}
+
+/// Dirección donde arranca un núcleo secundario (se le pasa a Limine).
+pub fn ap_entry() -> u64 {
+    nsos_ap_entry as *const () as u64
+}
+
+/// Prepara un núcleo secundario, ya en las tablas del kernel y en su pila:
+/// su índice, vectores, FP/SIMD y timers fuera de EL0, PAN y su interfaz
+/// del GIC (el timer arranca en [`time::init_ap`]). No toma el lock grande
+/// ni toca estructuras compartidas.
+pub fn init_ap(index: usize) {
+    set_cpu_index(index);
+    init_cpu_regs();
+    paging::harden_ap();
+    gic::init_cpu();
 }
 
 /// Lee el device tree (antes de `mm::init`: el blob está en el HHDM de
@@ -263,9 +349,19 @@ pub mod time {
         );
     }
 
-    /// Llamado por el handler del timer: cuenta el tick y lo vuelve a armar.
+    /// Arranca el timer de un núcleo secundario (cada núcleo tiene el suyo,
+    /// en la misma PPI).
+    pub fn init_ap() {
+        gic::enable(TIMER_INTID);
+        arm(INTERVAL.load(Ordering::Relaxed));
+    }
+
+    /// Llamado por el handler del timer: cuenta el tick (solo los del
+    /// núcleo 0: los ticks miden el tiempo) y lo vuelve a armar.
     pub fn on_tick() {
-        TICKS.fetch_add(1, Ordering::Relaxed);
+        if super::cpu_index() == 0 {
+            TICKS.fetch_add(1, Ordering::Relaxed);
+        }
         arm(INTERVAL.load(Ordering::Relaxed));
     }
 

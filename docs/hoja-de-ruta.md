@@ -40,7 +40,11 @@ de lo ya hecho está en el [historial](historial.md).
 2. Red: SSH desde la consola ([ssh.md](ssh.md)), DHCP y DNS
    ([red.md](red.md)) ya andan. Sigue guardar las claves de los servidores
    (`known_hosts`) en el almacén.
-3. SMP (el *handoff* en `channel_call` ya está).
+3. SMP: el kernel corre en un núcleo a la vez (un lock grande, ver
+   [historial](historial.md)). Sigue: locks más finos donde el lock grande
+   se note, avisos entre núcleos (IPI) para que un hilo despertado no
+   espere el próximo tick de un núcleo libre, e interrupciones de
+   dispositivos repartidas entre núcleos.
 
 ## Riesgos
 

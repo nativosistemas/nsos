@@ -28,7 +28,7 @@ if [[ "${ARCH:-x86_64}" == "aarch64" ]]; then
     # el del almacén (si se agrega uno), como en una Pi que arranca de la SD.
     VIRTCON_LOG="${VIRTCON_LOG:-$ROOT/build/virtcon.log}"
     exec qemu-system-aarch64 \
-        -M virt,gic-version=2,acpi=off -cpu "${ARM_CPU:-cortex-a76}" -m 256M \
+        -M virt,gic-version=2,acpi=off -cpu "${ARM_CPU:-cortex-a76}" -m 256M -smp 2 \
         -bios "$AAVMF" \
         -drive if=none,format=raw,file="$ISO",id=hd0 \
         -device nvme,drive=hd0,serial=nsos-boot \

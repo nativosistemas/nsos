@@ -128,4 +128,5 @@ Mandá el log entero del puerto serie. Lo más útil:
   de Linux pero no se probó en la placa. Si en el arranque aparece `azar: 0
   bits de entropía`, la syscall `random` no da números (y la cell `enlace`
   no arranca); mandame ese log.
-* **Un solo núcleo**: nsos usa uno de los cuatro.
+* **Cuatro núcleos**: nsos los arranca con Limine (PSCI), igual que en QEMU,
+  pero en la placa no se probó.
