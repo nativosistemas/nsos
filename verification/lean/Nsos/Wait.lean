@@ -19,6 +19,7 @@ señales, y quien activa una señal despierta a todos los registrados en ella.
 |---|---|
 | `start` | `sched::block_current()` al entrar en `wait` |
 | `scan` | registrar y mirar un ítem bajo el lock del objeto (`Endpoint::watch`, `Cell::watch_exit`) |
+| `fail` | un registro no entra en la cuota de memoria del kernel (`WaitList::add_current` da `NoMemory`): `wait` se despierta a sí mismo y vuelve con el error |
 | `finish` | terminar el recorrido y ceder la CPU (`arch::yield_now`) |
 | `resume` | volver de `yield_now` ya despierto |
 | `raise` | `send` (`READABLE`), `recv` (`WRITABLE` del peer), cierre (`PEER_CLOSED`), `terminate` (`CELL_EXITED`): `wake_all` de la lista de la señal |
@@ -47,13 +48,19 @@ señales, y quien activa una señal despierta a todos los registrados en ella.
   es inofensivo porque todo bucle de espera vuelve a mirar).
 * No modela qué devuelve `wait` (eso es `nsos_kcore::wait::Observed`), solo
   si el hilo puede quedar dormido.
+* Cuánto cuesta un registro: cada uno se cobra a la memoria del kernel de
+  quien espera (`kernel/src/waitlist.rs`), con los pasos de `QuotaModel`.
+  Acá solo importa que un registro puede fallar en cualquier ítem del
+  recorrido (`fail`), y entonces el hilo no se duerme.
 
 ## Mutaciones que rompen la demostración
 
 Ver `docs/hoja-de-ruta.md` (hito 12): marcar bloqueado al final del
 recorrido en vez de al principio, que `raise` despierte solo al primero de
 la lista, que `scan` no se despierte a sí mismo si el ítem ya está listo y
-que `scan` registre solo la primera señal pedida.
+que `scan` registre solo la primera señal pedida. Para `fail`: que el hilo
+siga a dormir en vez de despertarse (como si el registro que no entró
+estuviera hecho).
 -/
 
 namespace Nsos.WaitModel
@@ -88,6 +95,9 @@ def St.ready (s : St) (it : Item) : Bool := it.wanted.any (s.active it.obj)
 inductive Ev where
   | start (t : Tid) (items : List Item)
   | scan (t : Tid)
+  /-- El registro del próximo ítem no entra en la cuota: `wait` vuelve con
+  `NoMemory` sin dormir. -/
+  | fail (t : Tid)
   | finish (t : Tid)
   | resume (t : Tid)
   | raise (o : Obj) (g : Sig)
@@ -115,6 +125,12 @@ def St.step (s : St) : Ev → Option St
           runnable := fun u => if u = t then s.runnable t || s.ready it else s.runnable u
           phase := fun u => if u = t then .scanning items (k + 1) else s.phase u }
       else none
+    | _ => none
+  | .fail t =>
+    match s.phase t with
+    | .scanning _ _ => some { s with
+        runnable := fun u => if u = t then true else s.runnable u
+        phase := fun u => if u = t then .idle else s.phase u }
     | _ => none
   | .finish t =>
     match s.phase t with
@@ -206,6 +222,16 @@ theorem step_inv {s s' : St} {e : Ev} (h : s.Inv) (hs : s.step e = some s') : s'
           exact ⟨fun its k' hph it hit => covered_reg (h1 its k' hph it hit),
             fun its hph it hit => covered_reg (h2 its hph it hit)⟩
       · cases hs
+    · cases hs
+  | fail t =>
+    simp only [St.step] at hs
+    split at hs
+    · cases hs
+      intro u hu
+      by_cases hut : u = t
+      · subst hut; simp at hu
+      · simp only [hut, ite_false] at hu ⊢
+        exact h u hu
     · cases hs
   | finish t =>
     simp only [St.step] at hs

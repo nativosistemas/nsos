@@ -8,11 +8,3 @@ license.workspace = true
 
 [dependencies]
 smoltcp = { version = "=0.14.0", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4", "socket-dns"] }
-
-[lints.rust]
-# `cfg(kani)`: pruebas de Kani (ver verification/kani.md).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
-
-[dev-dependencies]
-# El `Vec` de los servidores de nombres de `DhcpRepr` (el mismo que usa smoltcp).
-heapless = "0.9"

@@ -321,6 +321,141 @@ impl Rsdp {
 #[link_section = ".requests"]
 pub static RSDP: Request<Rsdp> = Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c]);
 
+/// Request de los núcleos secundarios (MP). Además del id, la revisión y
+/// la respuesta lleva `flags` (bit 0 en x86_64: x2APIC; no se pide, el
+/// kernel usa el APIC local por MMIO).
+#[repr(C)]
+pub struct MpRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: UnsafeCell<*const Mp>,
+    flags: u64,
+}
+
+// SAFETY: ídem BaseRevision.
+unsafe impl Sync for MpRequest {}
+
+impl MpRequest {
+    /// Respuesta del bootloader, si la hubo.
+    pub fn response(&self) -> Option<&'static Mp> {
+        // SAFETY: ver invariantes del módulo.
+        unsafe { self.response.get().read_volatile().as_ref() }
+    }
+}
+
+/// Respuesta MP: un `MpInfo` por núcleo, incluido el de arranque.
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+pub struct Mp {
+    revision: u64,
+    flags: u32,
+    bsp_lapic_id: u32,
+    cpu_count: u64,
+    cpus: *const *mut MpInfo,
+}
+
+/// Respuesta MP: un `MpInfo` por núcleo, incluido el de arranque.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+pub struct Mp {
+    revision: u64,
+    flags: u64,
+    bsp_mpidr: u64,
+    cpu_count: u64,
+    cpus: *const *mut MpInfo,
+}
+
+/// Un núcleo, tal como lo deja Limine: esperando que se escriba
+/// `goto_address`.
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+pub struct MpInfo {
+    processor_id: u32,
+    lapic_id: u32,
+    reserved: u64,
+    goto_address: core::sync::atomic::AtomicU64,
+    extra_argument: core::sync::atomic::AtomicU64,
+}
+
+/// Un núcleo, tal como lo deja Limine: esperando que se escriba
+/// `goto_address`.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+pub struct MpInfo {
+    processor_id: u32,
+    reserved1: u32,
+    mpidr: u64,
+    reserved: u64,
+    goto_address: core::sync::atomic::AtomicU64,
+    extra_argument: core::sync::atomic::AtomicU64,
+}
+
+/// Desplazamiento de `extra_argument` en `MpInfo` (lo lee el código de
+/// entrada de un núcleo secundario).
+pub const MP_EXTRA_ARGUMENT: usize = core::mem::offset_of!(MpInfo, extra_argument);
+
+impl Mp {
+    /// Identificador del núcleo de arranque (LAPIC o MPIDR).
+    fn bsp_id(&self) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        return self.bsp_lapic_id as u64;
+        #[cfg(target_arch = "aarch64")]
+        return self.bsp_mpidr;
+    }
+
+    /// Los núcleos secundarios (sin el de arranque).
+    pub fn secondaries(&self) -> impl Iterator<Item = &'static MpInfo> + '_ {
+        let bsp = self.bsp_id();
+        (0..self.cpu_count as usize)
+            .map(move |i| {
+                // SAFETY: Limine da `cpu_count` punteros válidos a
+                // estructuras que viven en memoria del bootloader (no se
+                // reclama).
+                unsafe { &*self.cpus.add(i).read() }
+            })
+            .filter(move |c| c.hw_id() != bsp)
+    }
+}
+
+impl MpInfo {
+    /// Identificador del núcleo (LAPIC o MPIDR).
+    pub fn hw_id(&self) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        return self.lapic_id as u64;
+        #[cfg(target_arch = "aarch64")]
+        return self.mpidr;
+    }
+
+    /// Arranca el núcleo en `entry` (con un puntero a esta estructura en el
+    /// primer argumento) y `arg` en `extra_argument`.
+    ///
+    /// # Safety
+    /// `entry` debe poder correr en el estado en que Limine deja un núcleo
+    /// secundario; se llama una sola vez por núcleo.
+    pub unsafe fn start(&self, entry: u64, arg: u64) {
+        // El núcleo lee `extra_argument` después de ver `goto_address`, que
+        // se publica con release.
+        self.extra_argument
+            .store(arg, core::sync::atomic::Ordering::Relaxed);
+        self.goto_address
+            .store(entry, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[used]
+#[link_section = ".requests"]
+pub static MP: MpRequest = MpRequest {
+    id: [
+        COMMON_MAGIC[0],
+        COMMON_MAGIC[1],
+        0x95a67b819a1b857e,
+        0xa0b61b723b6a73e0,
+    ],
+    revision: 0,
+    response: UnsafeCell::new(core::ptr::null()),
+    flags: 0,
+};
+
 #[used]
 #[link_section = ".requests_end_marker"]
 static END_MARKER: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];

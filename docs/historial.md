@@ -697,25 +697,125 @@ interrupciones apagadas: unos 89 ms en hardware real a 115200 baudios.
 
 ## DHCP y DNS (hecho)
 
-* `red` pide la dirección, la puerta de enlace y el servidor de nombres por
-  DHCP, y resuelve nombres por DNS (los sockets `dhcpv4` y `dns` de
-  smoltcp). La línea de comandos del kernel puede fijar la dirección
-  (`ip=a.b.c.d/n[,puerta]`) y el servidor de nombres (`dns=a.b.c.d`); el
-  formato que el kernel le pasa a `red` es `nsos_abi::netcfg`, con Kani
-  (`encode_decode_any`, `decode_any`, `ipv4_text_any`, `parse_ipv4_any`;
-  tres mutaciones).
-* El contrato `tcp` suma `Resolve` → `Resolved`/`NotFound` e `Info` →
-  `Config`, un pedido por vez. Modelo primero: `Contract.tcp` en Lean
-  (`tcp_check`, cota 1; tres mutaciones del modelo lo rompen) y la tabla de
-  Rust comparada con el modelo (`contract_model`; una mutación).
-* Antes de preguntar, `red` comprueba que sea un nombre de máquina
-  (`name::valid`, Kani `valid_any`, dos mutaciones): una dirección mal
-  escrita no sale como pregunta.
-* La semilla de smoltcp era 0: números de secuencia de TCP e
-  identificadores de DNS predecibles. Ahora sale de la syscall `random`.
-* Consola: `red` (la configuración y de dónde salió), `dns <nombre>`, y
-  `tcp` y `ssh` aceptan nombres.
-* Pruebas: `crates/tcpip/tests/dhcp_dns.rs` contra un servidor DHCP y DNS
-  de prueba (tres mutaciones), fuzz `tcpip` con DHCP y DNS, y
-  `tools/dns-test.py` en QEMU con un servidor de nombres de prueba en el
-  host (dos mutaciones).
+* `red` pide la dirección por DHCP cuando la configuración del kernel trae
+  `0.0.0.0` (ahora siempre): en QEMU toma 10.0.2.15/24, la puerta de enlace
+  y el servidor DNS. Una dirección distinta de cero sigue siendo fija. Los
+  pedidos que llegan antes de tener dirección esperan, con su plazo.
+* Modelo primero: el contrato `tcp` suma `Resolve` → `Resolved` o
+  `Unresolved` (`Contract.tcp`, cota 1, un pedido por vez de la clase que
+  sea). Dos mutaciones (`tcpResolveNoWait`: sin esperar la respuesta, sin
+  cota; `tcpResolveNondet`: una respuesta con dos destinos) hacen fallar el
+  control, también en Rust.
+* `crates/tcpip`: los clientes DHCP y DNS de smoltcp (`socket-dhcpv4`,
+  `socket-dns`), `Net::resolve`, `lookup`, `cancel_resolve` y `ipv4`, y
+  `valid_name`. Probada en el host contra un router de mentira (ARP, DHCP
+  y DNS). La semilla de la pila sale ahora de la syscall `random`: antes era
+  cero, así que los números de secuencia de TCP y, con DNS, los
+  identificadores de las consultas eran previsibles.
+* Consola: `dns <nombre> [servidor]`, y `tcp` y `ssh` aceptan nombres.
+* `terminal-test.py`: DHCP con el servidor de QEMU y un servidor DNS propio
+  en el host (puerto 53, que en la CI se habilita con `sysctl`).
+* De paso: el primer intento puso el nombre antes del servidor en
+  `Resolve`, y `red` descartaba el pedido sin contestar (un `Bytes` tiene
+  que ir al final del mensaje: toma el resto). Lo encontró la prueba en
+  QEMU; la consola quedaba esperando. Ver [red.md](red.md).
+
+## Reloj fino como derecho y listas de espera cobradas (hecho)
+
+Dos huecos chicos del [modelo de amenazas](amenazas.md).
+
+* Reloj (punto 1, canales laterales): sin la capacidad `Clock`,
+  `clock_monotonic` da el tiempo redondeado hacia abajo a 1 ms
+  (`kcore::clock::coarse`); con una capacidad `Clock` con `READ`, en
+  nanosegundos; con otro handle, un error. `Clock` es un tipo de objeto
+  nuevo (7) que crea solo el kernel al arrancar; lo reciben `puntual` (mide
+  huecos de 200 µs) y `bench`. Las demás cells usan `clock_ns` tal cual: sus
+  plazos son de milisegundos (`red` cuenta los de TCP, DHCP y DNS en
+  milisegundos enteros, así que no cambia nada). El contador de la CPU deja de leerse desde
+  las cells: CR4.TSD en x86_64 (`rdtsc` da #GP); en ARM64 ya lo impedía
+  `CNTKCTL_EL1` = 0. Modelo `Clock.lean` (monotonía, granos enteros, el
+  valor fino solo con la capacidad); Kani no termina con el resto de 64
+  bits, así que sobre `u64` lo comprueban tests en el host. La cell `reloj` lo prueba en QEMU (con la
+  capacidad, sin `READ`, y leyendo el contador, que la termina); `intruso`,
+  los abusos sin capacidad.
+* Listas de espera (punto 4): cada registro en la lista de espera de un
+  extremo de canal, de una cell o de una línea de interrupción
+  (`kernel/src/waitlist.rs`) se cobra a la memoria del kernel de la cell
+  que espera, y el despertar lo devuelve (también si la cell ya murió: va a
+  su supervisor). Sin cuota, `wait` y las syscalls que duermen devuelven
+  `NoMemory` sin dormir: paso nuevo `fail` en `Wait.lean`, con el mismo
+  invariante. ktest `cuotas: las listas de espera se cobran y se
+  devuelven`.
+
+## *Handoff* en `channel_call` (hecho)
+
+Primera mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
+
+* Antes, el servidor que despertaba un `channel_call` se ponía al final de
+  la cola de listos y el cliente, al bloquearse esperando la respuesta, le
+  pasaba la CPU al primero de la cola. Ahora `channel_call` arma un
+  *handoff* (`sched::handoff_arm`): el primer hilo que despierta el pedido
+  es el destino, y cuando el cliente deja la CPU corre él, aunque no sea el
+  primero de la cola.
+* El handoff no se salta las reservas de CPU: la elección la hace
+  `nsos_kcore::sched::pick`, y un servidor sin reserva no se adelanta a una
+  cell que la tiene. Modelo antes del código: `pick` y `tick_pick` en
+  `Cpu.lean` (la elección es un paso válido del período, así que
+  `reserved` sigue valiendo; mutación: no mirar la reserva del destino).
+  Kani sobre el código real: `pick_respects_reserves`, con la misma
+  mutación.
+* ktest `handoff: channel_call le pasó la CPU al servidor` (`cliente` le
+  pide a `contador` con `channel_call`), y la línea final de la prueba
+  cuenta los handoffs.
+
+## SMP con un lock grande (hecho)
+
+Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
+
+* El kernel arranca los demás núcleos con el pedido MP de Limine (hasta 8;
+  `nosmp` usa uno solo). Cada núcleo tiene su hilo *idle*, su timer y su
+  lugar en el scheduler (`sched::PerCpu`: hilo actual, zombie, comienzo de
+  la porción); la cola de listos es una sola. Las cells corren en paralelo.
+* El kernel corre en un núcleo a la vez: un **lock grande** (`kernel/src/smp.rs`,
+  un ticket lock con dueño) se toma al entrar al kernel y se suelta solo al
+  volver a una cell, **después** de pasar a la pila del hilo elegido, o en
+  el hilo *idle* antes de detener el núcleo. Así siguen valiendo todas las
+  invariantes de un núcleo (estructuras sin lock propio, interrupciones
+  apagadas como exclusión). Las excepciones son trabajo lento que solo toca
+  datos con lock propio, y lo hace sin el lock (`smp::unlocked`): el hilo de
+  la consola al escribir en el UART, y `mem_create` al buscar y poner a cero
+  los marcos. Con el lock tomado frenaban las syscalls de las cells de los
+  otros núcleos: la prueba de `puntual` lo mostró en KVM (el UART) y en
+  ARM64 emulado (ktest midió `mem_create` de 1 MiB de hasta 185 ms, y 213 de
+  más de 10 ms). También lo frenaba la búsqueda de marcos contiguos del
+  allocador, con las interrupciones apagadas en su lock: ktest mide el
+  tramo más largo con interrupciones apagadas por un `IrqSpinLock` y dónde
+  se tomó, y marcaba 140 ms; ahora busca de a palabras (`last_used`).
+  La consola, por su lado, escribe hasta 512 bytes antes de volver al lock
+  grande: de a 16, en KVM se atrasaba tanto que la prueba del almacén con
+  `kill -9` vio el disco 142 versiones por delante del log. Y el contador
+  de bytes del UART que usa ktest para ver que `debug_log` no escribe es
+  por núcleo: el global contaba lo que la consola escribía en el otro.
+  Y un núcleo que vuelve
+  a un hilo del kernel le cede el lock a otro que lo espera
+  (`nsos_smp_yield`): si no, uno que corría hilos del kernel seguidos no lo
+  soltaba nunca (la CI midió esperas de 261 ms). Modelo antes del código: `Smp.lean`
+  (`stacks_exclusive`: nunca corren dos núcleos sobre la pila de un mismo
+  hilo; `ready_free`: un hilo de la cola no es el actual de ningún núcleo).
+  Mutaciones: soltar el lock antes de cambiar de pila, o elegir sin el lock.
+* x86_64: un TSS (y una pila de doble fallo) por núcleo, y una página por
+  núcleo en `.kpti_data` con las variables de KPTI y su pila de entrada. El
+  stub de interrupción la encuentra por el selector de su TSS (`str`), y
+  hay un stub de `syscall` por núcleo (sin `swapgs`). PCID: cada núcleo
+  tiene sus lugares, y desmapear o liberar una raíz los marca para vaciar
+  en todos (`asid::invalidate_all`, `forget_all`; Kani:
+  `smp_switch_is_safe`, con la mutación de no marcar los otros núcleos).
+* ARM64: el índice del núcleo en `TPIDR_EL1`; cada núcleo carga los
+  registros del MMU del BSP antes de tocar su pila, y habilita su interfaz
+  del GIC y su timer (PPI 27).
+* Las interrupciones de dispositivos siguen yendo al núcleo 0, y los ticks
+  que miden el tiempo son los del núcleo 0.
+* QEMU corre con `-smp 2` en las dos arquitecturas: el arranque exige `smp:
+  2 de 2 núcleos en marcha`, ktest suma `smp: los hilos corren también en
+  otros núcleos` y exige que las cells hayan corrido en más de un núcleo; el
+  caso `sin-azar` corre con `nosmp`.

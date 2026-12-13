@@ -16,6 +16,11 @@
 //!   equivalente del TSS.
 //! - El frame devuelto por `trap_entry` debe ser uno guardado por esta ruta
 //!   (o fabricado con el mismo layout) en una pila que siga viva.
+//! - Varios núcleos (`crate::smp`): `trap_entry` toma el lock grande antes
+//!   que nada, y la salida hacia EL0 lo suelta (`nsos_smp_leave`) recién en
+//!   la pila del hilo elegido; después solo toca esa pila. La salida hacia
+//!   un hilo del kernel lo cede si otro núcleo lo espera (`nsos_smp_yield`),
+//!   también en la pila del hilo elegido.
 
 use super::{gic, time};
 use crate::sched;
@@ -56,6 +61,7 @@ const SPSR_PAN: u64 = 1 << 22;
 /// Clases de excepción (`ESR_EL1.EC`).
 mod ec {
     pub const SVC64: u64 = 0x15;
+    pub const SYS64: u64 = 0x18;
     pub const IABT_LOWER: u64 = 0x20;
     pub const IABT_SAME: u64 = 0x21;
     pub const DABT_LOWER: u64 = 0x24;
@@ -70,6 +76,11 @@ pub const FAULT_PAGE: u64 = ec::DABT_LOWER;
 /// Código de excepción de ejecutar una página sin permiso (UXN) desde EL0:
 /// instruction abort.
 pub const FAULT_EXEC: u64 = ec::IABT_LOWER;
+
+/// Código de excepción de leer el contador del timer (`mrs cntvct_el0`)
+/// desde EL0: acceso a un registro de sistema prohibido, por
+/// `CNTKCTL_EL1` = 0.
+pub const FAULT_TIMER: u64 = ec::SYS64;
 
 fn pan_bit() -> u64 {
     if super::paging::pan_enabled() {
@@ -199,6 +210,17 @@ nsos_trap_common:
     mov x0, sp
     bl {entry}
     mov sp, x0
+    // Ya en la pila del hilo elegido (`crate::smp`): hacia EL0 (`SPSR.M` =
+    // 0), soltar el lock grande; hacia un hilo del kernel, cedérselo a otro
+    // núcleo si lo espera.
+    ldr x3, [sp, #264]
+    tst x3, #0xF
+    b.ne 2f
+    bl nsos_smp_leave
+    b 1f
+2:
+    bl nsos_smp_yield
+1:
     ldp x2, x3, [sp, #256]
     msr elr_el1, x2
     msr spsr_el1, x3
@@ -249,6 +271,9 @@ extern "C" fn trap_entry(frame: *mut TrapFrame) -> *mut TrapFrame {
     // SAFETY: la rutina común pasa un puntero a un TrapFrame recién guardado
     // en la pila actual, válido y exclusivo durante esta llamada.
     let f = unsafe { &mut *frame };
+    // Primero, el lock grande: con él, el resto del kernel corre en un
+    // núcleo a la vez (`crate::smp`).
+    crate::smp::enter();
     crate::trap::finish(handle(f, frame))
 }
 
@@ -295,6 +320,7 @@ pub fn count(id: u32) -> u32 {
 }
 
 fn irq(raw: *mut TrapFrame) -> *mut TrapFrame {
+    let t0 = time::now_ns();
     let id = gic::ack();
     COUNTS[id as usize % 1024].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     match id {
@@ -302,11 +328,13 @@ fn irq(raw: *mut TrapFrame) -> *mut TrapFrame {
         time::TIMER_INTID => {
             time::on_tick();
             gic::eoi(id);
+            crate::smp::note_irq(time::now_ns().saturating_sub(t0));
             sched::schedule(raw)
         }
         id if gic::valid_spi(id) => {
             crate::irq::on_irq(id);
             gic::eoi(id);
+            crate::smp::note_irq(time::now_ns().saturating_sub(t0));
             sched::schedule(raw)
         }
         _ => {

@@ -17,15 +17,11 @@ nsos arrancó hace 3,135 s
 | `ayuda` | lista los comandos |
 | `eco <texto>` | repite el texto |
 | `tiempo` | hace cuánto arrancó nsos |
-| `red` | la dirección, la puerta de enlace y el servidor de nombres, y de dónde salieron (DHCP o fijos) ([red.md](red.md)) |
-| `dns <nombre>` | la dirección de un nombre |
-| `tcp <máquina> <puerto> <texto>` | se conecta por TCP, manda el texto y muestra lo que llega unos segundos ([red.md](red.md)) |
-| `ssh <usuario>@<máquina> [puerto]` | se conecta por SSH a otra máquina; `~.` corta ([ssh.md](ssh.md)) |
+| `dns <nombre> [servidor]` | la dirección IPv4 de un nombre, por DNS; el servidor es el de la configuración (DHCP) si no se dice ([red.md](red.md)); solo si hay red |
+| `tcp <máquina> <puerto> <texto>` | se conecta por TCP, manda el texto y muestra lo que llega unos segundos ([red.md](red.md)); la máquina va en números o por nombre; solo si hay red |
+| `ssh <usuario>@<máquina> [puerto]` | se conecta por SSH a otra máquina (en números o por nombre); `~.` corta ([ssh.md](ssh.md)); solo si hay red |
 | `limpiar` | borra la pantalla |
 | `salir` | termina la consola |
-
-Una máquina es una dirección (`10.0.2.2`) o un nombre, que `red` resuelve
-por DNS. Los comandos de red solo andan si hay red.
 
 Edición mínima: letras ASCII, borrar (`Backspace`) y Enter. Las flechas y
 los demás escapes se ignoran.

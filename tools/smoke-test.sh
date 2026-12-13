@@ -13,7 +13,8 @@
 #   4. benchmarks (bandera `bench`, kernel en release): solo la cell `bench`
 #      corriendo; ver tools/bench-summary.sh.
 # En el caso 1 además se exige que el texto de la cell `hola` haya salido
-# por la consola virtio (driver `virtcon` en user-space).
+# por la consola virtio (driver `virtcon` en user-space), y que arranquen
+# los dos núcleos (`-smp 2`).
 #
 # Con ARCH=aarch64 (QEMU `virt`, UEFI, device tree y PCI por ECAM) corren
 # los mismos casos, con PAN en vez de SMAP; la salida de QEMU es por
@@ -72,8 +73,17 @@ if [[ "$ARCH" == "aarch64" ]]; then
 fi
 
 VIRTCON_PATTERN="hola desde una cell" run_case boot "test-exit" 33 "ktest: .* 0 fallos" "$@"
-# Sin fuentes de entropía: el generador no da nada (ni a las cells).
-run_case sin-azar "test-exit sin-azar" 33 "ktest: .* 0 fallos" "$@"
+# Los dos núcleos de QEMU (`-smp 2`) arrancaron (ktest exige además que las
+# cells hayan corrido en los dos).
+boot_log="$ROOT/build/boot.log"
+[[ "$ARCH" == "aarch64" ]] && boot_log="$ROOT/build/$ARCH-boot.log"
+grep -q "smp: 2 de 2 núcleos en marcha" "$boot_log" || {
+    echo "FALLO [boot]: no arrancaron los dos núcleos" >&2
+    exit 1
+}
+# Sin fuentes de entropía: el generador no da nada (ni a las cells). Y con
+# un solo núcleo (`nosmp`), el camino sin SMP.
+run_case sin-azar "test-exit sin-azar nosmp" 33 "ktest: .* 0 fallos" "$@"
 run_case wx-fault "test-wx-fault" 35 "escritura sin permiso" "$@"
 run_case "$SMAP" "test-smap-fault" 35 "lectura sin permiso" "$@"
 # IOMMU, con remapeo de interrupciones en x86_64: `edu` no alcanza por DMA
@@ -106,16 +116,6 @@ done
 if [[ $# -eq 0 ]]; then
     log="$ROOT/build/$ARCH-consola.log"
     "$ROOT/tools/terminal-test.py" >"$log" 2>&1 || {
-        cat "$log"
-        exit 1
-    }
-    tail -n 1 "$log"
-fi
-# DHCP y DNS (una vez por arquitectura): ver tools/dns-test.py; escucha en
-# el puerto 53 del host (root o net.ipv4.ip_unprivileged_port_start=53).
-if [[ $# -eq 0 ]]; then
-    log="$ROOT/build/$ARCH-dns.log"
-    "$ROOT/tools/dns-test.py" >"$log" 2>&1 || {
         cat "$log"
         exit 1
     }

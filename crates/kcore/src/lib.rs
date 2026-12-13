@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod acpi;
 pub mod asid;
+pub mod clock;
 pub mod cspace;
 pub mod drbg;
 pub mod elf;
@@ -26,6 +27,7 @@ pub mod paging_arm64;
 pub mod platform;
 pub mod quota;
 pub mod ring;
+pub mod sched;
 pub mod smmu;
 pub mod vtd;
 pub mod wait;

@@ -13,7 +13,8 @@ pub mod serial;
 pub mod syscall;
 pub mod trap;
 
-use core::arch::asm;
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicU64, Ordering};
 use port::Port;
 
 pub use idt::{initial_frame, TrapFrame};
@@ -33,6 +34,9 @@ pub unsafe fn enter_cell(kernel: u64, user: u64) {
 pub const FAULT_PAGE: u64 = 14;
 /// Código de excepción de ejecutar una página sin permiso (NX): también #PF.
 pub const FAULT_EXEC: u64 = 14;
+/// Código de excepción de leer el contador de la CPU (`rdtsc`) desde una
+/// cell: #GP, por CR4.TSD.
+pub const FAULT_TIMER: u64 = 13;
 
 /// Dispositivos que hay que mapear después de `mm::init`: el IOAPIC (COM1
 /// es un puerto de E/S y el APIC local lo mapea `time::init`).
@@ -111,6 +115,11 @@ pub mod time {
         );
     }
 
+    /// Arranca el timer de un núcleo secundario.
+    pub fn init_ap() {
+        apic::init_ap();
+    }
+
     /// Interrupciones de timer desde el arranque.
     pub fn ticks() -> u64 {
         apic::ticks()
@@ -139,7 +148,64 @@ pub mod time {
 pub fn init_cpu() {
     gdt::init();
     idt::init();
-    syscall::init();
+    syscall::init(0);
+}
+
+/// Índice del núcleo actual (`crate::smp`): sale del selector de su TSS.
+#[inline]
+pub fn cpu_index() -> usize {
+    gdt::cpu_index()
+}
+
+/// Raíz del kernel que carga un núcleo secundario al arrancar
+/// ([`ap_entry`]): las tablas de Limine no mapean el heap, donde está su
+/// pila.
+#[no_mangle]
+static NSOS_AP_CR3: AtomicU64 = AtomicU64::new(0);
+
+// Entrada de un núcleo secundario (Limine: `rdi` = su `limine_mp_info`, en
+// el HHDM, con las tablas de Limine; NX y CR0.WP ya activos). Lee el
+// argumento (`smp::ApStart`), pasa a las tablas del kernel y a su pila, y
+// sigue en `smp::ap_main`.
+global_asm!(
+    r#"
+.section .text
+.global nsos_ap_entry
+nsos_ap_entry:
+    cli
+    mov rdi, [rdi + {extra}]
+    mov rax, [rip + NSOS_AP_CR3]
+    mov cr3, rax
+    mov rsp, [rdi + 8]
+    xor ebp, ebp
+    call {main}
+    ud2
+"#,
+    extra = const crate::boot::limine::MP_EXTRA_ARGUMENT,
+    main = sym crate::smp::ap_main,
+);
+
+extern "C" {
+    fn nsos_ap_entry();
+}
+
+/// Dirección donde arranca un núcleo secundario (se le pasa a Limine).
+/// Antes deja anotado lo que necesita la entrada.
+pub fn ap_entry() -> u64 {
+    NSOS_AP_CR3.store(crate::mm::kernel_root(), Ordering::Relaxed);
+    nsos_ap_entry as *const () as u64
+}
+
+/// Prepara un núcleo secundario, ya en las tablas del kernel y en su pila:
+/// GDT, TSS (el suyo), IDT, `syscall`, las protecciones de la CPU y su APIC
+/// local (el timer arranca en [`time::init_ap`]). No toma el lock grande ni
+/// toca estructuras compartidas salvo las propias del núcleo.
+pub fn init_ap(index: usize) {
+    gdt::load(index);
+    idt::load();
+    syscall::init(index);
+    kpti::loaded_plain(crate::mm::kernel_root());
+    paging::harden_ap();
 }
 
 /// Cede la CPU al scheduler mediante una interrupción de software.

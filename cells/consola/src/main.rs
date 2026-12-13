@@ -7,26 +7,26 @@
 //! lee el teclado y escribe sin prefijo.
 //!
 //! Capacidad de arranque 2, si hay red: el canal de pedidos de la cell `red`
-//! (cliente del contrato `tcp`). Sin él, la consola no tiene red.
+//! (cliente del contrato `tcp`): conexiones y nombres (DNS). Sin él, la
+//! consola no tiene red.
 //!
 //! Capacidad de arranque 3, si hay red: la imagen de la cell `ssh`, que
 //! arranca el comando `ssh` (ver `docs/ssh.md`).
 //!
 //! Edición mínima: letras ASCII, borrar (`DEL` o `BS`) y Enter (`CR` o `LF`).
-//! Comandos: `ayuda`, `eco <texto>`, `tiempo`, `red`, `dns <nombre>`,
+//! Comandos: `ayuda`, `eco <texto>`, `tiempo`, `dns <nombre> [servidor]`,
 //! `tcp <máquina> <puerto> <texto>`, `ssh usuario@máquina [puerto]`,
-//! `limpiar`, `salir`. Una máquina es una dirección (`10.0.2.2`) o un
-//! nombre, que resuelve `red` por DNS.
+//! `limpiar`, `salir`. La máquina va en números (`10.0.2.2`) o por nombre
+//! (`nsos.ar`, que se resuelve por DNS).
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
 
 use nsos_rt::abi::cap::{signals, CapHandle};
-use nsos_rt::abi::netcfg;
 use nsos_rt::abi::syscall::{cell_state, flags::NONBLOCK, WAIT_FOREVER};
-use nsos_rt::abi::{Error, Rights};
-use nsos_rt::contract::protocols::{tcp, tcp_data, tcp_source, terminal};
+use nsos_rt::abi::Rights;
+use nsos_rt::contract::protocols::{tcp, tcp_data, terminal};
 use nsos_rt::contract::{Bytes, Chan, RecvError, TrySendError};
 use nsos_rt::{
     bootstrap, cap_drop, cap_dup, cell_kill, cell_spawn_with_quota, cell_status,
@@ -133,8 +133,7 @@ impl Shell {
                 self.out(
                     "comandos:\n  ayuda          esta lista\n  eco <texto>    repite el texto\n  \
                      tiempo         hace cuánto arrancó nsos\n  \
-                     red            la dirección de la red y de dónde salió\n  \
-                     dns <nombre>   la dirección de un nombre\n  \
+                     dns <nombre> [servidor]  la dirección de un nombre\n  \
                      tcp <máquina> <puerto> <texto>  manda el texto por TCP y muestra la respuesta\n  \
                      ssh <usuario>@<máquina> [puerto]  se conecta por SSH (~. corta)\n  \
                      limpiar        borra la pantalla\n  \
@@ -159,10 +158,9 @@ impl Shell {
                 ]);
                 self.out(b" s\n");
             }
+            b"dns" => self.dns(arg),
             b"tcp" => self.tcp(arg),
             b"ssh" => self.ssh(arg),
-            b"dns" => self.dns(arg),
-            b"red" => self.red(),
             b"limpiar" => {
                 self.out(b"\x1b[2J\x1b[H");
             }
@@ -181,114 +179,91 @@ impl Shell {
 }
 
 impl Shell {
-    /// La dirección de `host`: escrita en números, o por DNS. Si no se
-    /// puede, lo dice y `None`.
-    fn address(&mut self, host: &[u8]) -> Option<[u8; 4]> {
-        if let Some(ip) = parse_ip(host) {
-            return Some(ip);
-        }
+    /// Pide a `red` la dirección de `name` (por DNS, al servidor `server` o
+    /// al de la configuración si es `0.0.0.0`). Si no se puede, lo dice y
+    /// `None`.
+    fn resolve(&mut self, name: &[u8], server: [u8; 4]) -> Option<[u8; 4]> {
         let Some(net) = self.net.take() else {
             self.out("no hay red\n".as_bytes());
             return None;
         };
-        let Some(name) = Bytes::new(host) else {
-            self.out("nombre demasiado largo\n".as_bytes());
+        let Some(bytes) = Bytes::new(name) else {
             self.net = Some(net);
+            self.out("nombre demasiado largo\n".as_bytes());
             return None;
         };
-        let reply = match net.send(tcp::Resolve { name }) {
+        let reply = match net.send(tcp::Resolve {
+            server,
+            name: bytes,
+        }) {
             Ok(c) => c.recv(),
             Err(_) => {
                 self.out("la red se fue\n".as_bytes());
                 return None;
             }
         };
-        let why = match reply {
+        match reply {
             Ok(tcp::client::recv::Resolving::Resolved(c, m)) => {
                 self.net = Some(c);
-                return Some(m.addr);
+                Some(m.addr)
             }
-            Ok(tcp::client::recv::Resolving::NotFound(c, m)) => {
+            Ok(tcp::client::recv::Resolving::Unresolved(c, r)) => {
                 self.net = Some(c);
-                m.code
+                if r.code == 0 {
+                    self.out("no encontré \"".as_bytes());
+                    self.out(name);
+                    self.out(b"\"\n");
+                } else {
+                    self.out("no pude resolver \"".as_bytes());
+                    self.out(name);
+                    self.out("\" (código ".as_bytes());
+                    self.out_num(r.code as u64);
+                    self.out(b")\n");
+                }
+                None
             }
             Err(_) => {
                 self.out("la red se fue\n".as_bytes());
-                return None;
+                None
             }
-        };
-        let msg = match u16::try_from(why).ok().and_then(Error::from_code) {
-            Some(Error::InvalidArgs) => "no es un nombre ni una dirección",
-            Some(Error::Unsupported) => "no hay servidor de nombres",
-            Some(Error::TimedOut) => "el servidor de nombres no contestó",
-            _ => "no encontré",
-        };
-        self.out(msg.as_bytes());
-        self.out(b" \"");
-        self.out(host);
-        self.out(b"\"\n");
-        None
+        }
     }
 
-    /// `dns <nombre>`: la dirección de un nombre.
+    /// Una máquina: en números o por nombre (DNS).
+    fn host(&mut self, s: &[u8]) -> Option<[u8; 4]> {
+        match parse_ip(s) {
+            Some(ip) => Some(ip),
+            None => self.resolve(s, [0; 4]),
+        }
+    }
+
+    /// Escribe una dirección IPv4.
+    fn out_ip(&mut self, ip: [u8; 4]) {
+        for (i, b) in ip.into_iter().enumerate() {
+            if i > 0 {
+                self.out(b".");
+            }
+            self.out_num(b as u64);
+        }
+    }
+
+    /// `dns <nombre> [servidor]`: la dirección del nombre.
     fn dns(&mut self, arg: &[u8]) {
-        if arg.is_empty() || arg.contains(&b' ') {
-            self.out("uso: dns <nombre>\n".as_bytes());
+        let mut words = arg.split(|&c| c == b' ').filter(|w| !w.is_empty());
+        let name = words.next();
+        let server = match words.next() {
+            None => Some([0; 4]),
+            Some(s) => parse_ip(s),
+        };
+        let (Some(name), Some(server), None) = (name, server, words.next()) else {
+            self.out("uso: dns <nombre> [servidor]\n".as_bytes());
             return;
-        }
-        if let Some(ip) = self.address(arg) {
-            let mut buf = [0u8; 15];
-            self.out(arg);
+        };
+        if let Some(ip) = self.resolve(name, server) {
+            self.out(name);
             self.out(b": ");
-            self.out(ip_text(ip, &mut buf));
+            self.out_ip(ip);
             self.out(b"\n");
-        }
-    }
-
-    /// `red`: la configuración de la red y de dónde salió.
-    fn red(&mut self) {
-        let Some(net) = self.net.take() else {
-            self.out("no hay red\n".as_bytes());
-            return;
-        };
-        let cfg = match net.send(tcp::Info {}).map(|c| c.recv()) {
-            Ok(Ok(tcp::client::recv::Asking::Config(c, m))) => {
-                self.net = Some(c);
-                m
-            }
-            _ => {
-                self.out("la red se fue\n".as_bytes());
-                return;
-            }
-        };
-        let from = |s: u8| -> &'static [u8] {
-            match s {
-                tcp_source::DHCP => b" (DHCP)\n",
-                tcp_source::FIXED => b" (fija)\n",
-                _ => b"\n",
-            }
-        };
-        let mut buf = [0u8; 15];
-        if cfg.source == tcp_source::NONE {
-            self.out("dirección: todavía ninguna (esperando DHCP)\n".as_bytes());
-        } else {
-            self.out("dirección: ".as_bytes());
-            self.out(ip_text(cfg.addr, &mut buf));
-            self.out(b"/");
-            self.out_num(cfg.prefix as u64);
-            self.out(from(cfg.source));
-            if cfg.gateway != [0; 4] {
-                self.out(b"puerta de enlace: ");
-                self.out(ip_text(cfg.gateway, &mut buf));
-                self.out(b"\n");
-            }
-        }
-        if cfg.dns_source == tcp_source::NONE {
-            self.out("servidor de nombres: ninguno\n".as_bytes());
-        } else {
-            self.out(b"servidor de nombres: ");
-            self.out(ip_text(cfg.dns, &mut buf));
-            self.out(from(cfg.dns_source));
         }
     }
 
@@ -330,14 +305,14 @@ impl Shell {
     fn tcp(&mut self, arg: &[u8]) {
         let mut words = arg.splitn(3, |&c| c == b' ');
         let (Some(host), Some(port), text) = (
-            words.next().filter(|h| !h.is_empty()),
+            words.next().filter(|w| !w.is_empty()),
             words.next().and_then(parse_port),
             words.next().unwrap_or(&[]),
         ) else {
             self.out("uso: tcp <máquina> <puerto> <texto>\n".as_bytes());
             return;
         };
-        let Some(ip) = self.address(host) else {
+        let Some(ip) = self.host(host) else {
             return;
         };
         let Some(data) = self.connect(ip, port) else {
@@ -413,11 +388,15 @@ impl Shell {
             return;
         };
         let (user, host) = (&target[..at], &target[at + 1..]);
+        if host.is_empty() {
+            self.out("uso: ssh usuario@máquina [puerto]\n".as_bytes());
+            return;
+        }
         if user.is_empty() || user.len() > USER_MAX || !user.iter().all(|c| c.is_ascii_graphic()) {
             self.out("usuario inválido\n".as_bytes());
             return;
         }
-        let Some(ip) = self.address(host) else {
+        let Some(ip) = self.host(host) else {
             return;
         };
         let Some(cfg) = config(user, host) else {
@@ -533,15 +512,14 @@ fn config(user: &[u8], host: &[u8]) -> Option<CapHandle> {
     ro.ok()
 }
 
-/// `a.b.c.d` (`nsos_abi::netcfg::parse_ipv4`).
+/// `a.b.c.d`.
 fn parse_ip(s: &[u8]) -> Option<[u8; 4]> {
-    netcfg::parse_ipv4(s)
-}
-
-/// Escribe una dirección en `out`.
-fn ip_text(addr: [u8; 4], out: &mut [u8; 15]) -> &[u8] {
-    let n = netcfg::format_ipv4(addr, out);
-    &out[..n]
+    let mut ip = [0u8; 4];
+    let mut parts = s.split(|&c| c == b'.');
+    for b in ip.iter_mut() {
+        *b = u8::try_from(parse_num(parts.next()?)?).ok()?;
+    }
+    parts.next().is_none().then_some(ip)
 }
 
 fn parse_port(s: &[u8]) -> Option<u16> {

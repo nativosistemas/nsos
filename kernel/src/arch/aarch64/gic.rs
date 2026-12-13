@@ -48,11 +48,18 @@ pub fn init(gicd: Region, gicc: Region) {
         Ordering::Relaxed,
     );
     write(&GICD, GICD_CTLR, 1);
+    init_cpu();
+}
+
+/// Habilita la interfaz de CPU del núcleo actual (cada núcleo tiene la
+/// suya, en la misma dirección).
+pub fn init_cpu() {
     write(&GICC, GICC_PMR, 0xFF);
     write(&GICC, GICC_CTLR, 1);
 }
 
-/// Habilita la interrupción `id` (SGI/PPI/SPI) con prioridad media.
+/// Habilita la interrupción `id` (SGI/PPI/SPI) con prioridad media. Las
+/// SGI y PPI (0 a 31) son de cada núcleo: las habilita cada uno.
 pub fn enable(id: u32) {
     let prio = GICD_IPRIORITYR + (id as u64 & !3);
     let shift = (id % 4) * 8;

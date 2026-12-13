@@ -31,6 +31,10 @@ const TESTS: &[Test] = &[
     ("scheduler: apropiación entre 3 hilos", preemption),
     ("scheduler: yield alterna hilos", yield_alternates),
     ("scheduler: 50 hilos terminan y se liberan", many_threads),
+    (
+        "smp: los hilos corren también en otros núcleos",
+        smp_threads,
+    ),
     ("ipc: extremo en su propia cola se libera", ipc_self_loop),
     ("ipc: ciclo de dos canales se libera", ipc_two_cycle),
     ("ipc: extremo alcanzable no se libera", ipc_reachable_kept),
@@ -39,10 +43,79 @@ const TESTS: &[Test] = &[
         cpu_reserve_moves,
     ),
     (
+        "cuotas: las listas de espera se cobran y se devuelven",
+        waitlist_charged,
+    ),
+    (
         "azar: números distintos, o ninguno sin fuentes",
         random_numbers,
     ),
 ];
+
+/// Cada registro en una lista de espera le cobra `WAITER_KMEM` a la memoria
+/// del kernel de quien espera, una sola vez por hilo y por lista; se le
+/// devuelve al despertar, al morir el objeto o, si la cell ya murió, a su
+/// supervisor. Sin lugar en la cuota, el registro no entra. Y lo que ocupa
+/// la lista en el heap no pasa de lo cobrado.
+fn waitlist_charged() -> Result<(), &'static str> {
+    use crate::waitlist::{WaitList, WAITER_KMEM};
+    use nsos_abi::Error;
+    let root = crate::quota::root();
+    let before = root.kmem_avail();
+    // Una cuota de un marco: 512 bytes de memoria del kernel.
+    let a = root.split(1, 0).map_err(|_| "split")?;
+    let fits = a.kmem_avail() / WAITER_KMEM;
+    check(fits >= 1, "no entra ni un registro en un marco de cuota")?;
+    let mut l = WaitList::new();
+    for t in 0..fits {
+        l.add(1000 + t, Some(a.clone())).map_err(|_| "no entró")?;
+    }
+    check(
+        a.kmem_avail() == 512 - fits * WAITER_KMEM,
+        "no cobró cada registro",
+    )?;
+    l.add(1000, Some(a.clone())).map_err(|_| "repetido")?;
+    check(
+        a.kmem_avail() == 512 - fits * WAITER_KMEM && l.len() == fits as usize,
+        "un hilo ya anotado se cobró o se anotó dos veces",
+    )?;
+    check(
+        l.add(1000 + fits, Some(a.clone())) == Err(Error::NoMemory) && l.len() == fits as usize,
+        "se pasó de la cuota",
+    )?;
+    let ws = l.take();
+    check(
+        a.kmem_avail() == 512 - fits * WAITER_KMEM,
+        "devolvió antes de soltar",
+    )?;
+    drop(ws);
+    check(a.kmem_avail() == 512, "despertar no devolvió")?;
+    // Un registro que queda en el objeto después de que la cell murió se
+    // le devuelve al supervisor cuando el objeto muere.
+    let mut l = WaitList::new();
+    l.add(7, Some(a.clone())).map_err(|_| "no entró")?;
+    a.close();
+    check(
+        root.kmem_avail() == before - WAITER_KMEM,
+        "el supervisor no heredó el registro",
+    )?;
+    drop(l);
+    check(root.kmem_avail() == before, "morir el objeto no devolvió")?;
+    // El heap: con muchos registros, lo reservado (capacidad del `Vec`) no
+    // pasa de lo cobrado. Con la cuenta raíz.
+    let mut l = WaitList::new();
+    let n = 1000u64;
+    for t in 0..n {
+        l.add(t, Some(root.clone())).map_err(|_| "no entró")?;
+        check(
+            (l.capacity() * core::mem::size_of::<crate::waitlist::Waiter>()) as u64
+                <= (t + 1) * WAITER_KMEM,
+            "la lista ocupa más de lo cobrado",
+        )?;
+    }
+    drop(l);
+    check(root.kmem_avail() == before, "no volvió todo")
+}
 
 /// Con fuentes, el generador está instanciado y dos pedidos dan bytes
 /// distintos; con `sin-azar`, no está instanciado y no da nada (ni toca la
@@ -360,7 +433,7 @@ fn breakpoint() -> Result<(), &'static str> {
 fn wait_ticks(n: u64) {
     let target = time::ticks() + n;
     while time::ticks() < target {
-        cpu::wait_for_interrupt();
+        crate::smp::idle();
     }
 }
 
@@ -438,13 +511,47 @@ fn many_threads() -> Result<(), &'static str> {
     }
     sched::wait_all();
     check(done.load(Ordering::Relaxed) == 50, "no corrieron todos")?;
-    // Forzar un cambio más para liberar el último zombie.
-    crate::arch::yield_now();
+    // Unos ticks para que cada núcleo pase por el scheduler y libere su
+    // último zombie (con varios núcleos, el de otro lo libera ese).
+    wait_ticks(3);
     let (used1, _) = mm::heap::usage();
     // Tolerancia: crecimiento de las colas internas del scheduler.
     check(
         used1 <= used0 + 4096,
         "las pilas de los hilos muertos no se liberaron",
+    )
+}
+
+/// Con varios núcleos, los hilos del kernel corren también en los
+/// secundarios (de a uno: mientras corren tienen el lock grande) y el
+/// scheduler no pierde ninguno. Cada hilo espera soltando el lock
+/// (`smp::idle`), así otro núcleo puede tomar los demás.
+fn smp_threads() -> Result<(), &'static str> {
+    if crate::smp::online() < 2 {
+        kprint!("(un solo núcleo) ");
+        return Ok(());
+    }
+    const N: u64 = 8;
+    let others = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicU64::new(0));
+    let end = time::now_ns() + 3_000_000_000;
+    for _ in 0..N {
+        let (o, d) = (others.clone(), done.clone());
+        sched::spawn("smp", move || {
+            while o.load(Ordering::Relaxed) == 0 && time::now_ns() < end {
+                if crate::smp::cpu() != 0 {
+                    o.fetch_add(1, Ordering::Relaxed);
+                }
+                crate::smp::idle();
+            }
+            d.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    sched::wait_all();
+    check(done.load(Ordering::Relaxed) == N, "no terminaron todos")?;
+    check(
+        others.load(Ordering::Relaxed) > 0,
+        "ningún hilo corrió en otro núcleo",
     )
 }
 
@@ -520,8 +627,13 @@ fn ipc_reachable_kept() -> Result<(), &'static str> {
 /// aislamiento y termina por fallo de página. El kernel debe seguir vivo.
 /// Modo benchmark: arranca solo la cell `bench` y espera que termine con 0.
 pub fn run_bench() -> bool {
-    let caps =
-        (|| Ok::<_, &'static str>(alloc::vec![crate::image("pong")?, crate::image("fragil")?]))();
+    let caps = (|| {
+        Ok::<_, &'static str>(alloc::vec![
+            crate::image("pong")?,
+            crate::image("fragil")?,
+            crate::cell::clock_cap(),
+        ])
+    })();
     let (Some(bench), Ok(caps)) = (crate::module("bench"), caps) else {
         kprintln!("bench: faltan módulos");
         return false;
@@ -789,6 +901,8 @@ pub fn run_cells() -> bool {
     // idle): el idle solo corre con la cola vacía, y las `acaparadora` que
     // giran no la dejan vacía. Arrancadas desde acá, las últimas esperaban
     // a que terminaran las primeras, y `puntual` competía con menos.
+    crate::smp::reset_stats();
+    crate::sync::reset_irq_off();
     let result = Arc::new(crate::sync::IrqSpinLock::new(None));
     let r = result.clone();
     sched::spawn("arranque", move || {
@@ -798,6 +912,49 @@ pub fn run_cells() -> bool {
     if let Some(Err(e)) = *result.lock() {
         kprintln!("  FALLO: {}", e);
         return false;
+    }
+    if crate::smp::online() > 1 {
+        let (site, name) = crate::smp::max_hold_where();
+        let long = crate::smp::long_holds();
+        let mut line = alloc::format!(
+            "ktest: lock grande con las cells (tenencia máxima {} µs, soltada en {} con el hilo {}; de más de 10 ms:",
+            crate::smp::max_hold() / 1000,
+            site,
+            name
+        );
+        for (i, n) in long.iter().enumerate() {
+            line.push_str(&alloc::format!(" {} {}", crate::smp::SITES[i], n));
+        }
+        let (irq, sched) = crate::smp::max_irq_sched();
+        let (nr, ns, slow) = crate::smp::max_syscall();
+        line.push_str(&alloc::format!(
+            "; interrupción más lenta {} µs, scheduler más lento {} µs, syscall más lenta {:?} {} µs, {} de más de 10 ms):",
+            irq / 1000,
+            sched / 1000,
+            nsos_abi::Syscall::from_raw(nr),
+            ns / 1000,
+            slow
+        ));
+        let (off, at) = crate::sync::max_irq_off();
+        if let Some(at) = at {
+            line.push_str(&alloc::format!(
+                " interrupciones apagadas por un IrqSpinLock hasta {} µs, tomado en {}:{};",
+                off / 1000,
+                at.file(),
+                at.line()
+            ));
+        }
+        for c in 0..crate::smp::online() {
+            let (ticks, wait, max_wait) = crate::smp::cpu_stats(c);
+            line.push_str(&alloc::format!(
+                " núcleo {}: {} ticks, {} ms de espera (máx {} µs);",
+                c,
+                ticks,
+                wait / 1_000_000,
+                max_wait / 1000
+            ));
+        }
+        kprintln!("{}", line);
     }
     let exits = crate::cell::EXITS.lock().clone();
     let status = |n: &str| exits.iter().find(|(name, _)| name == n).map(|(_, s)| *s);
@@ -829,6 +986,11 @@ pub fn run_cells() -> bool {
         "caos: 50000 syscalls al azar y termina con 0",
         status("caos") == Some(Exited(0)),
     );
+    // `cliente` le hace sus pedidos a `contador` con `channel_call`.
+    check(
+        "handoff: channel_call le pasó la CPU al servidor",
+        sched::handoffs() > 0,
+    );
     check(
         "espera: semántica de wait y channel_call y termina con 0",
         status("espera") == Some(Exited(0)),
@@ -852,6 +1014,19 @@ pub fn run_cells() -> bool {
                 vector: crate::arch::FAULT_EXEC,
                 rip: 0x5a00_0000,
                 addr: 0x5a00_0000,
+            })
+        ),
+    );
+    // Si el kernel dejara leer el contador de la CPU desde una cell, `reloj`
+    // terminaría con 3 (y cualquier cell tendría el reloj fino).
+    check(
+        "reloj: fino solo con la capacidad, y fallo al leer el contador",
+        matches!(
+            status("reloj"),
+            Some(Faulted {
+                vector: crate::arch::FAULT_TIMER,
+                addr: 0,
+                ..
             })
         ),
     );
@@ -979,6 +1154,16 @@ pub fn run_cells() -> bool {
             "KPTI: las cells corren con su raíz de usuario",
             entries > 0 && wrong == 0,
         );
+    }
+    // SMP: con varios núcleos, las cells corrieron en más de uno.
+    if crate::smp::online() > 1 {
+        let n = sched::cpus_with_cells();
+        kprintln!(
+            "ktest: SMP: {} núcleos, cells en {}",
+            crate::smp::online(),
+            n
+        );
+        check("SMP: las cells corrieron en más de un núcleo", n > 1);
     }
     check(
         "las cuotas volvieron enteras a la cuenta del kernel",

@@ -28,12 +28,13 @@ físico.
 | El kernel no puede ser engañado para tocar memoria ajena en nombre de una cell | `usercopy` traduce cada página con las tablas de la cell y exige USER (y WRITABLE); nunca desreferencia punteros de usuario | `intruso`: punteros al kernel y a código propio; `caos`: 50 000 syscalls al azar; fuzz `msg`: `Message::from_bytes` sobre cualquier mensaje |
 | …y eso lo hace cumplir la CPU | **SMAP**: el kernel no puede acceder a páginas de usuario; **SMEP**: no puede ejecutarlas. `AC` se limpia en cada entrada (SFMASK y `clac`). En ARM64: **PAN** (se repone en cada excepción) y **PXN** en toda página de cell | `test-smap-fault`: una lectura directa del kernel a una página de usuario termina en #PF (en ARM64, en un permission fault) |
 | En ARM64, lo que ve el kernel es lo que hace cumplir la MMU | Codec entre entradas neutras y descriptores ARM64 (`kcore::paging_arm64`); `TCR_EL1` con permisos jerárquicos y sin PBHA; `SCTLR_EL1.WXN` | Kani: `codec_roundtrip`, `hw_agrees_with_view`, `map_then_hw` contra un modelo de la MMU escrito desde el manual (4 mutaciones las rompen); `intruso`, `fragil` y `test-wx-fault` en QEMU `virt` |
+| Una cell sin la capacidad `Clock` no mide tiempos con más resolución que 1 ms con el reloj del kernel ni con el de la CPU | `clock_monotonic` sin capacidad redondea hacia abajo a un múltiplo de `CLOCK_COARSE_NS` (`kcore::clock::coarse`); con una capacidad `Clock` con `READ` da nanosegundos, y cualquier otro handle es un error. El kernel crea esas capacidades solo al arrancar, para las cells que miden tiempos finos (`puntual`, `bench`). El contador de la CPU no se lee desde una cell: CR4.TSD en x86_64 (`rdtsc` → #GP) y `CNTKCTL_EL1` = 0 en ARM64 | Lean: `ClockModel.coarse_le`, `coarse_mod`, `coarse_mono`, `coarse_same_granule`, `coarse_whole_granules`, `fine_needs_clock`. Tests en el host de `kcore::clock` (Kani no termina con el resto de 64 bits). QEMU: `reloj` (con la capacidad, nanosegundos; una copia sin `READ`, `AccessDenied`; leer el contador → #GP o excepción de registro de sistema); `intruso` (sin capacidad, múltiplos de 1 ms; handles inválidos, de otro tipo o sin `READ`, error) |
 | Una cell no frena el scheduler ni toca hardware de la CPU | x86_64: anillo 3 (sin `cli`, sin puertos fuera de `IoPorts`). ARM64: `SCTLR_EL1.UMA` = 0 (no enmascara IRQ), `CNTKCTL_EL1` = 0 (no toca timers), FP/SIMD deshabilitado | `dormilona` girando es terminada; `caos` |
 | Un dispositivo solo hace DMA a los objetos que el kernel creó para él (x86_64 con VT-d; ARM64 con SMMUv3) | Un dominio del IOMMU por dispositivo, con los objetos de DMA que el kernel le asigna al entregárselos a su driver (la dirección física es la de DMA); el dominio guarda una referencia, así que un objeto no se libera mientras el dispositivo lo alcance, y al soltarlo se quita del dominio y se vacía la IOTLB antes de liberarlo. La DMAR de ACPI se lee con `kcore::acpi`, que no confía en el firmware | Lean: `IommuModel.dma_only_own`, `run_dma_only_own` (nunca el kernel, un marco libre, uno de una cell, uno de `mem_create` ni uno de otro dispositivo; 4 mutaciones la rompen). Kani: `entries_any`, `index_any` (formato de las tablas de VT-d), `rsdp_any`, `table_any`, `next_item_any`, `endpoint_any`. Fuzz `acpi`. QEMU (`intel-iommu` y `edu`): el DMA entre sus objetos funciona, leer y escribir memoria del kernel queda bloqueado (con el fallo registrado), un objeto soltado deja de alcanzarse y sus marcos vuelven (6 mutaciones lo rompen) |
 | Un dispositivo no dispara interrupciones: solo el IOAPIC, con los vectores de sus líneas (x86_64, con remapeo de interrupciones de VT-d) | Remapeo prendido con `CFI` apagado (el formato compatible, que trae el vector en el mensaje, se bloquea); la tabla solo tiene una entrada por línea del IOAPIC, con el IOAPIC como único origen (`SVT`), y el IOAPIC manda mensajes remapeables. Las invalidaciones van por la cola de invalidación | Lean: `IntRemapModel.only_ioapic`, `device_silent`, `vector_in_range` (nunca una excepción ni el vector de las syscalls; 4 mutaciones las rompen). Kani: `irte_any`, `ioapic_remapped_any`. QEMU (`intremap=on`): un índice sin entrada queda bloqueado, la MSI de `edu` con el índice de una línea del IOAPIC queda bloqueada por el origen, y el arranque completo recibe las interrupciones del IOAPIC por la tabla (3 mutaciones lo rompen) |
 | En ARM64, un dispositivo no dispara interrupciones por MSI ni alcanza memoria fuera de su dominio (SMMUv3) | Una tabla de streams lineal con todas las entradas inválidas (el SMMU aborta todo) y, por dispositivo con objetos, una entrada que traduce por la etapa 1 con un descriptor de contexto propio (ASID) y tablas del mismo formato que las de la CPU, armadas con el `AddressSpace` verificado; el dispositivo accede como EL0. Al soltar un objeto: se quita, se invalida por ASID y recién ahí se libera. El doorbell de MSI no está en ningún dominio | Lean: `IommuModel.dma_only_own` (el mismo modelo). Kani: `ste_any`, `cd_any`, `queue_any`, `sid_map_any`, y `hw_agrees_with_view` para las tablas. QEMU (`-M virt,iommu=smmuv3` y `edu`): DMA entre sus objetos sí, memoria del kernel no, un objeto soltado no, y una MSI al doorbell del GICv2m no; el arranque completo con el SMMU (4 mutaciones lo rompen) |
 | Solo la cell de la consola lee lo que se teclea, y solo ella escribe en la consola sin el prefijo `[nombre]` | El teclado (el puerto serie) va por un canal con el contrato `terminal`, cuyo otro extremo el kernel le da solo a la cell `consola`; lo que manda una cell por `debug_log` sale siempre con su nombre adelante, y solo lo que llega por la terminal sale tal cual. El kernel manda las teclas sin esperar (si la cola está llena, las descarta) y descarta lo que llega fuera de protocolo | Lean: `Contract.terminal_is_stream` (las propiedades de los flujos) y el modelo de capacidades (`no_forging`). `contract_model`: la tabla de Rust es la del modelo. QEMU (`tools/terminal-test.py`, x86_64 y ARM64): se teclean comandos, se borran letras y la salida no lleva prefijo; escribirla con prefijo o cambiar la tabla lo hace fallar |
-| Solo una cell con un canal de la cell `red` usa la red, y una conexión solo la usa quien tiene su canal | `red` es la única cell con el canal del driver `virtnet` (flujo `eth`); pedir conexiones, nombres y la configuración es el contrato `tcp` (un pedido por vez), y cada conexión es un canal `tcp_data` propio. Las tramas viajan en pedazos con número y etiqueta: una trama con un pedazo perdido se descarta entera, nunca se mezcla con otra. La semilla de la pila (números de secuencia de TCP, identificadores de DNS y DHCP) sale de la syscall `random` | Lean: `Contract.tcp_check` (con `Resolve` e `Info`; 3 mutaciones del modelo lo rompen), `eth_is_stream`, `tcpData_is_stream` y el modelo de capacidades (`no_forging`). Kani: `frag::lossy_any` (con un canal que pierde pedazos cualesquiera, cada trama que sale es una de las enviadas; 2 mutaciones la rompen), `roundtrip_any`. Fuzz `tcpip` (también con DHCP y DNS) y `frag`. Test en el host `seed_changes_ids` (sin la semilla falla). QEMU (`terminal-test.py`, `dns-test.py`): la consola se conecta por TCP a un servidor del host y recibe una respuesta de varios segmentos; la dirección sale de DHCP o es la fija de `ip=`; sin el canal `tcp`, «no hay red» |
+| Solo una cell con un canal de la cell `red` usa la red, y una conexión solo la usa quien tiene su canal | `red` es la única cell con el canal del driver `virtnet` (flujo `eth`); pedir conexiones (y resolver nombres) es el contrato `tcp`, y cada conexión es un canal `tcp_data` propio. Las tramas viajan en pedazos con número y etiqueta: una trama con un pedazo perdido se descarta entera, nunca se mezcla con otra | Lean: `Contract.tcp_check` (un pedido por vez; sin esperar la respuesta, o con una respuesta de dos destinos, falla), `eth_is_stream`, `tcpData_is_stream` y el modelo de capacidades (`no_forging`). Kani: `frag::lossy_any` (con un canal que pierde pedazos cualesquiera, cada trama que sale es una de las enviadas; 2 mutaciones la rompen), `roundtrip_any`. Fuzz `tcpip` y `frag`. QEMU (`terminal-test.py`): la consola se conecta por TCP a un servidor del host y recibe una respuesta de varios segmentos; sin el canal `tcp`, «no hay red». DHCP y DNS no son una garantía: ver el punto 19 |
 | Nadie fabrica ni amplía capacidades | Handles con generación; derechos que solo se atenúan; `GRANT` para moverlas | Lean: `no_forging`, `run_no_amplification`, `send_requires_grant`, `stale_handle_never_revives`; Kani sobre `kcore`; `intruso` |
 | Una interrupción va solo al driver de su línea, no satura la CPU y no se pierde | Una línea, un dueño (`IrqClaims`); la capacidad `Irq` sin `GRANT` ni `DUPLICATE`; el kernel enmascara al entregar y solo `irq_ack` con `CONTROL` desenmascara; al morir el dueño la línea queda enmascarada | Lean: `IrqModel.no_storm`, `no_lost_irq`, `ack_needs_owner`, `unowned_silent`, `claim_exclusive` (4 mutaciones las rompen); Kani: `claims_exclusive`, `intx_any`; `virtcon` intenta copiar y mandar su `Irq`; `intruso`: `irq_ack` sin capacidad, de un canal y de una memoria; ktest y los tests de migración y almacén exigen interrupciones reales |
 | Una cell solo toca el hardware que se le dio | `IoPorts` con desplazamientos relativos al rango; sin acceso a puertos fuera de él. En ARM64 el kernel asigna él mismo los BAR de E/S, y el acceso pasa por la ventana de E/S mapeada | `intruso`: puertos sin capacidad, con objetos de otro tipo. Kani: `io_ranges_disjoint` (dos rangos asignados nunca se solapan y caben en la ventana) y `pio_access_in_range` (el acceso cae entero en el rango y en la ventana) |
@@ -41,7 +42,7 @@ físico.
 | Un servidor SSH hostil alcanza, como mucho, la cell `ssh`; la clave del servidor se muestra y se acepta antes de mandar la contraseña, y la contraseña no se muestra | El cliente SSH (`crates/ssh`, sobre `sunset`) corre en una cell propia con tres capacidades: su terminal (cuya otra punta es la consola), la conexión TCP ya abierta y la configuración de solo lectura; no tiene el canal de pedidos de `red` ni la terminal de verdad. La consola le pasa el teclado sin esperar, como el kernel a ella. La huella SHA-256 de la clave se muestra y se pregunta antes de autenticarse; la contraseña se lee sin eco y su búfer se pone en cero | Modelo de capacidades (`no_forging`) y los flujos `terminal` y `tcp_data` (`Contract.terminal_is_stream`, `tcpData_is_stream`): no hay contratos nuevos. Kani: `base64_any`, `escape_any`. Tests en el host contra un servidor de `sunset`; fuzz `ssh`. QEMU (`tools/ssh-test.py`, x86_64 y ARM64, servidor paramiko): con `n` el servidor no ve intentos, la huella es la de su clave, la contraseña no aparece en pantalla, `~.` corta y la consola sigue viva; aceptar sin preguntar, ignorar `~.` o mostrar la contraseña lo hacen fallar |
 | La syscall `random` nunca da números de un generador sin entropía suficiente, ni escribe fuera del buffer de la cell | HMAC_DRBG (`kcore::drbg`) instanciado solo con 256 bits acreditados de fuentes de hardware (como mucho 8 por byte); sin eso, `Unsupported`; la salida pasa por `usercopy` | Vectores del NIST (480); Kani: `unseeded_gives_nothing`, `generate_limits`, `entropy_any`; ktest y `intruso` (números distintos, puntero al kernel, largo de más); arranque con `sin-azar` en `make smoke`/`smoke-arm`: ninguna cell recibe números |
 | Un fallo de una cell no afecta al kernel ni a las demás | Excepción en anillo 3 → se termina la cell, se cierran sus capacidades y se libera su memoria | `fragil`, `intruso`; ktest verifica que no se pierden marcos |
-| Una cell no deja sin memoria a otra, ni sin heap al kernel | Cuota por supervisor (`kernel/src/quota.rs`), con dos recursos que siguen las mismas reglas: los marcos y la memoria del kernel (512 B de heap por marco de cuota; el heap es una novena parte de la RAM libre). Lo que el kernel gasta por una cell (pila de kernel, CSpace, mensajes encolados, canales, mapeos) se cobra a la segunda. Cada marco de una cell (imagen, pila, tablas, objetos `Memory`) se cobra a su cuota; `cell_spawn` separa la de la hija de la cuota de quien la crea; al morir, lo disponible vuelve al supervisor y lo que sigue en uso pasa a ser suyo. Los marcos libres alcanzan siempre para todas las cuotas disponibles | Lean: `QuotaModel.step_inv`, `no_starvation`, `run_conserves` (3 mutaciones lo rompen). Kani: `charge_any`, `refund_any`, `split_any`, `absorb_any` (`kcore::quota` hace exactamente los pasos del modelo). QEMU: `glotona` pide objetos de 1 MiB hasta `NoMemory` y se frena en su cuota (sin cuotas se lleva 215 MiB); `charlatana` encola mensajes a sí misma hasta `NoMemory` y se frena en su memoria del kernel (678 mensajes; sin cobrarlos, 12 928); ktest comprueba que las dos cuotas vuelven enteras a la cuenta del kernel |
+| Una cell no deja sin memoria a otra, ni sin heap al kernel | Cuota por supervisor (`kernel/src/quota.rs`), con dos recursos que siguen las mismas reglas: los marcos y la memoria del kernel (512 B de heap por marco de cuota; el heap es una novena parte de la RAM libre). Lo que el kernel gasta por una cell (pila de kernel, CSpace, mensajes encolados, canales, mapeos, cada registro en una lista de espera de `wait`) se cobra a la segunda. Cada marco de una cell (imagen, pila, tablas, objetos `Memory`) se cobra a su cuota; `cell_spawn` separa la de la hija de la cuota de quien la crea; al morir, lo disponible vuelve al supervisor y lo que sigue en uso pasa a ser suyo. Los marcos libres alcanzan siempre para todas las cuotas disponibles | Lean: `QuotaModel.step_inv`, `no_starvation`, `run_conserves` (3 mutaciones lo rompen). Kani: `charge_any`, `refund_any`, `split_any`, `absorb_any` (`kcore::quota` hace exactamente los pasos del modelo). QEMU: `glotona` pide objetos de 1 MiB hasta `NoMemory` y se frena en su cuota (sin cuotas se lleva 215 MiB); `charlatana` encola mensajes a sí misma hasta `NoMemory` y se frena en su memoria del kernel (678 mensajes; sin cobrarlos, 12 928); ktest comprueba que las dos cuotas vuelven enteras a la cuenta del kernel, y que los registros en listas de espera se cobran, se frenan en la cuota con `NoMemory` y se devuelven al despertar (también los que quedan en un objeto después de que su cell murió) |
 | Una cell con reserva de CPU la recibe, hagan lo que hagan las demás | Reserva por supervisor en unidades de 10 ms por segundo (`quota::Account`): `cell_spawn` la separa de la de quien la crea y vuelve al morir, así que las reservas nunca suman más que el período (el kernel se guarda 10 unidades). El scheduler mide lo que corre cada cell en cada cambio de contexto y le da la CPU primero a quien todavía tiene reserva en el período; lo que sobra se reparte en round-robin | Lean: `CpuModel.reserved` (si las reservas suman como mucho el período, quien quiere correr todo el período recibe toda su reserva, elija lo que elija el scheduler entre las que tienen reserva; 3 mutaciones lo rompen); el reparto de reservas es una instancia de `QuotaModel`. Kani: `spawn_quota_any`. QEMU: `puntual` con 40 unidades corre más del 34 % del tiempo con 6 `acaparadora` girando (unas 540 milésimas; sin reservas, unas 125); ktest `cuotas: la reserva de CPU al repartir y al morir`: la reserva que vuelve al morir una hija cuenta recién desde el período siguiente, y el scheduler ve la reserva de cada cuenta aunque no tome su lock (4 mutaciones lo rompen) |
 | Una cell colgada se puede terminar, y toda cell creada tiene quien la termine | `cell_kill` con `CONTROL`; la cell muere desde su hilo, nunca a mitad de una syscall. `cell_spawn` reserva el lugar de la capacidad `Cell` antes de crear la hija (`CSpace::reserve`), así que nunca queda una hija sin supervisor | `dormilona` (bloqueada, girando y dormida en `wait`); Kani: `reserve_any`, `insert_reserved_any`, `reserved_after_*` (después de cualquier operación, la reserva sigue teniendo lugar) |
 | `wait` no deja a una cell dormida con un evento que le interesa, y solo observa lo que puede | El hilo se marca bloqueado **antes** de registrarse y mirar cada ítem bajo el lock de su objeto; quien activa una señal despierta a todos los registrados; cada handle necesita `WAIT` y señales que su tipo emita | Lean: `WaitModel.no_lost_wakeup`, `run_no_lost_wakeup` (4 mutaciones la rompen); Kani: `check_item_any`, `channel_signals_any`, `deadline_any`; `espera`, `init` y `contador-v1` en QEMU; `intruso`: 11 abusos de `wait`; `caos` |
@@ -91,9 +92,17 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    `wait`. Los mensajes (`payload`, `cap_slice`) se acotan con `min`. Lo
    que queda: no hay retpolines ni IBRS (Spectre v2), y el compilador
    podría, en teoría, volver a poner una rama en un índice enmascarado.
-   `clock_monotonic` da resolución de nanosegundos, útil para medir
-   tiempos. *Mitigación futura*: reducir la resolución del reloj para cells
-   sin un derecho específico.
+   Medir tiempos finos pide un derecho (*resuelto en parte*): sin la
+   capacidad `Clock`, `clock_monotonic` da múltiplos de 1 ms, y ninguna
+   cell lee el contador de la CPU (ver la tabla de arriba). Lo que queda:
+   el reloj grueso no impide medir, solo lo hace más lento. Una cell puede
+   contar vueltas de un bucle entre dos cambios de grano y calibrar así su
+   propio reloj; con SMP, dos cells de un mismo dueño en dos núcleos
+   pueden hacer que una cuente mientras la otra mide, y dos cells en
+   núcleos vecinos comparten cachés (L2/L3), un canal más que con un
+   núcleo solo. Los plazos de `wait` y de `channel_call` se cumplen con
+   resolución del timer del kernel, así que despertarse a tiempo también
+   da información. No hay ruido (*jitter*) en el reloj grueso.
 2. **DMA de los dispositivos.** *Resuelto en x86_64 con VT-d*: cada
    dispositivo tiene un dominio en el IOMMU con solo los objetos `Memory`
    que el kernel creó para él (ver la tabla de arriba). Lo que queda:
@@ -145,9 +154,14 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    kernel que gasta una cell también: su pila de kernel, su CSpace
    (reservada entera), los mensajes que encola, los canales y los mapeos se
    cobran a su cuota de memoria del kernel (512 B por marco de cuota), así
-   que ninguna cell agota el heap del kernel. Lo que queda: estructuras
-   chicas que no se cuentan (las listas de espera de `wait`, que tienen una
-   entrada por hilo y por objeto) y las reservas fijas del kernel
+   que ninguna cell agota el heap del kernel. Desde que cada registro en
+   una lista de espera de `wait` (de un extremo de canal, de una cell, de
+   una línea de interrupción) también se cobra (`waitlist::WAITER_KMEM`,
+   lo devuelve el despertar), si la cuota no alcanza `wait` y las syscalls
+   que duermen devuelven `NoMemory` sin dormir (`WaitModel.fail`). La lista
+   de la consola no se cobra: tiene a lo sumo un registro por hilo, se
+   vacía cada vez que la consola escribe en el UART y la cubre lo fijo de cada cell (`CELL_KMEM`). Lo que
+   queda: las reservas fijas del kernel
    (`KERNEL_RESERVE`, 8 MiB de marcos, y `KERNEL_KMEM_RESERVE`, 3 MiB de
    heap). Crear cells no tiene otro límite que la cuota. La CPU tiene
    *reservas por supervisor*: una cell con reserva recibe al menos esa
@@ -158,8 +172,8 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    demás con reserva la gastan antes (no hay plazos de tiempo real), y el
    kernel atiende interrupciones y syscalls con las interrupciones
    apagadas (punto 16). `wait` no agrega un vector nuevo: cada objeto
-   anota a lo sumo un registro por hilo y por lista, y el scheduler un
-   plazo por hilo.
+   anota a lo sumo un registro por hilo y por lista, cobrado a la cell que
+   espera, y el scheduler un plazo por hilo.
 5. **La consola es compartida y falsificable.** `debug_log` antepone el
    nombre de la cell solo al inicio de cada escritura; una cell puede
    escribir un salto de línea y luego texto que parezca venir de otra.
@@ -188,9 +202,23 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    Pi 4 se suma el firmware UEFI de pftf, también de confianza:
    `build-rpi4.sh` fija la versión y compara el SHA-256 si se le da
    (`RPI4_UEFI_SHA256`); si no, lo imprime.
-9. **Un solo núcleo.** Varias invariantes (syscalls con interrupciones
-   apagadas, la pila de kernel en una variable global) asumen un CPU. Con
-   SMP hay que revisarlas antes de prender el segundo núcleo.
+9. **Varios núcleos con un lock grande.** El kernel corre en un núcleo a
+   la vez (`kernel/src/smp.rs`), así que las invariantes de un núcleo
+   siguen valiendo; lo que es por núcleo (pila de entrada y variables de
+   KPTI, TSS, lugares de PCID) vive en la página de cada uno. Lo que
+   queda: (a) mientras un núcleo está en el kernel, los demás esperan
+   para entrar: una cell que hace muchas syscalls, o un hilo del kernel
+   con trabajo largo (arrancar cells), frena las syscalls de las cells de
+   los otros núcleos, y una reserva de CPU asegura tiempo de CPU pero no
+   acceso al kernel (el hilo de la consola escribe en el UART, y
+   `mem_create` pone a cero los marcos, sin el lock para no sumar a esto);
+   (b) un hilo despertado espera al próximo tick de un núcleo libre, y
+   `kill` sobre una cell que corre en otro núcleo surte efecto en su
+   próxima entrada al kernel o su próximo tick (a lo sumo una porción de
+   tiempo); (c) el kernel supone que el contador de tiempo (TSC o el
+   generic timer) está sincronizado entre núcleos, y en una máquina
+   donde no lo esté los plazos se miden mal; (d) las interrupciones de
+   dispositivos van todas al núcleo 0. `nosmp` arranca con uno solo.
 10. **ARM64 sin PAN (Raspberry Pi 4).** El Cortex-A72 es ARMv8.0: no tiene
    PAN, así que, como en un x86 sin SMAP, la CPU no impide que un bug del
    kernel lea o escriba una página de cell directamente. El diseño no lo
@@ -310,19 +338,19 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
     de las de esas bibliotecas. Solo contraseña; la contraseña pasa por la
     consola (que relaya el teclado) y por la cell `ssh`.
 
-19. **DHCP y DNS no están autenticados.** `red` cree lo que le contesta el
-    servidor DHCP y el servidor de nombres (no hay DNSSEC): alguien en la
-    red local puede darle otra dirección, otra puerta de enlace u otro
-    servidor de nombres, o contestar una pregunta de DNS con una dirección
-    falsa. Lo que se garantiza: la semilla de la pila sale de la syscall
-    `random`, así que quien no ve el tráfico no adivina el identificador ni
-    el puerto de una pregunta para falsificar la respuesta (antes era 0);
-    lo que no es un nombre de máquina no sale como pregunta (Kani
-    `valid_any`); y `ssh` muestra la huella de la clave del servidor, que
-    delata a una máquina impostora. `tcp` no tiene esa defensa. Sin números
-    al azar (`sin-azar`), `red` usa el reloj y lo avisa. La línea de
-    comandos del kernel (`ip=`, `dns=`) es de confianza, como el resto de
-    la configuración del arranque.
+19. **DHCP y DNS sin autenticar.** `red` toma la dirección, la puerta de
+    enlace y el servidor DNS de quien conteste por DHCP, y la dirección de
+    un nombre de quien conteste por DNS (sin DNSSEC). Quien esté en la
+    misma red puede dar una configuración falsa o adelantarse al servidor
+    con una respuesta falsa, y así llevar las conexiones por nombre (o
+    todas, con una puerta de enlace falsa) a otra máquina. Lo que lo hace
+    más difícil: la respuesta de DNS solo se toma del servidor al que se
+    preguntó, al puerto y con el identificador de la consulta, que salen
+    de la syscall `random` (también los números de secuencia de TCP); el
+    prefijo que da DHCP se limita a 32. Lo que lo descubre, para SSH, es
+    la huella de la clave del servidor (punto 18). Una conexión `tcp` sin
+    cifrar no tiene esa defensa. No rompe el aislamiento entre cells: la
+    configuración vive en `red`.
 
 ## Supuestos de confianza
 
@@ -336,6 +364,8 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
   valida (ver punto 11).
 * La pila SSH `sunset` y sus bibliotecas de criptografía hacen lo que
   dicen (ver punto 18).
+* Quien contesta por DHCP y DNS en la red dice la verdad, salvo para SSH,
+  donde manda la huella (ver punto 19).
 * El supervisor `init` recibe las imágenes del kernel y decide qué crear:
   quien controle `init` controla qué corre.
 

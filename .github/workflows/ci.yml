@@ -19,7 +19,7 @@ jobs:
           sudo apt-get install -y -qq qemu-system-x86 xorriso ovmf
           # El servidor SSH de tools/ssh-test.py.
           pip install --break-system-packages -q paramiko==5.1.0
-          # El servidor de nombres de tools/dns-test.py escucha en el 53.
+          # El servidor DNS de tools/terminal-test.py escucha en el puerto 53.
           sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
       - name: Lint
         run: make lint
@@ -59,7 +59,7 @@ jobs:
           sudo apt-get install -y -qq qemu-system-x86 xorriso ovmf
           # El servidor SSH de tools/ssh-test.py.
           pip install --break-system-packages -q paramiko==5.1.0
-          # El servidor de nombres de tools/dns-test.py escucha en el 53.
+          # El servidor DNS de tools/terminal-test.py escucha en el puerto 53.
           sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
       - name: Habilitar KVM
         run: |
@@ -102,7 +102,7 @@ jobs:
           sudo apt-get install -y -qq qemu-system-arm qemu-efi-aarch64 mtools dosfstools
           # El servidor SSH de tools/ssh-test.py.
           pip install --break-system-packages -q paramiko==5.1.0
-          # El servidor de nombres de tools/dns-test.py escucha en el 53.
+          # El servidor DNS de tools/terminal-test.py escucha en el puerto 53.
           sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
       - name: Arranque en QEMU virt (aarch64, UEFI)
         env:

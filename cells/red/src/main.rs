@@ -4,15 +4,15 @@
 //! Capacidades de arranque:
 //! 1. Canal con `virtnet` (cliente del flujo `eth`: tramas Ethernet crudas).
 //! 2. Canal con su cliente (servidor del contrato `tcp`): pedidos de
-//!    conexión, de nombres y de la configuración, de a uno.
-//! 3. `Memory` de solo lectura con la configuración (`nsos_abi::netcfg`):
-//!    sin nada, la dirección y el servidor de nombres salen de DHCP; la
-//!    línea de comandos del kernel puede fijarlos (`ip=`, `dns=`).
+//!    conexión y de nombres (DNS), de a uno.
+//! 3. `Memory` de solo lectura con la configuración: dirección IPv4 (4
+//!    bytes), largo del prefijo (1), puerta de enlace (4) y servidor DNS
+//!    (4). Con la dirección en `0.0.0.0`, la pide por DHCP (y lo demás
+//!    también sale de ahí).
 //!
-//! Un pedido de conexión o de un nombre que llega antes de que DHCP dé una
-//! dirección espera (hasta el plazo del pedido). La semilla de la pila
-//! (identificadores de DNS y DHCP, números de secuencia de TCP) sale de la
-//! syscall `random`.
+//! Mientras no hay dirección (DHCP no contestó todavía), los pedidos
+//! esperan; si sigue sin haber cuando vence su plazo, se rechazan con
+//! `TimedOut`.
 //!
 //! Cada conexión establecida es un canal `tcp_data` nuevo cuyo extremo del
 //! cliente va en `Connected`. `red` nunca espera a sus clientes: lo que un
@@ -33,54 +33,68 @@
 use nsos_link::frag;
 use nsos_rt::abi::cap::signals;
 use nsos_rt::abi::msg::MAX_DATA;
-use nsos_rt::abi::netcfg::{self, NetConfig};
 use nsos_rt::abi::{Error, Rights};
-use nsos_rt::contract::protocols::{eth, tcp, tcp_data, tcp_source};
+use nsos_rt::contract::protocols::{eth, tcp, tcp_data};
 use nsos_rt::contract::{Bytes, Chan, RecvError, TrySendError};
 use nsos_rt::{bootstrap, clock_ns, mem_map, println, random_u64, wait, wait_item, Sys};
 use nsos_tcpip::{
-    Conn, ConnState, Ipv4Config, Net, Query, ResolveError, Setup, Source, Status, Storage, CONNS,
-    MTU,
+    Conn, ConnState, Ipv4Config, Lookup, Net, ResolveError, Setup, Storage, CONNS, MTU,
 };
 
 type Eth = Chan<Sys, eth::client::Open>;
 type Data = Chan<Sys, tcp_data::server::Open>;
 
 /// Cuánto se espera a que una conexión se establezca (contando la espera
-/// por una dirección).
+/// por la dirección).
 const CONNECT_TIMEOUT_MS: u64 = 10_000;
-/// Cuánto se espera la dirección de un nombre (`smoltcp` deja de
-/// preguntar a los 10 s).
-const RESOLVE_TIMEOUT_MS: u64 = 12_000;
+/// Cuánto se espera una respuesta de DNS (smoltcp deja de reintentar a los
+/// 10 s; esto es por si acaso, y cuenta la espera por la dirección).
+const RESOLVE_TIMEOUT_MS: u64 = 15_000;
+/// Largo máximo de un nombre en el pedido (`tcp::Resolve`).
+const NAME_LEN: usize = 200;
 /// Espera máxima entre vueltas (la pila tiene sus propios plazos).
 const TICK_NS: u64 = 10_000_000;
 /// Búfer de cada sentido de cada conexión.
 const SOCK_BUF: usize = 2048;
 
 /// El canal de pedidos, según en qué estado está.
-// Hay uno solo y las cells no tienen heap: el nombre va adentro.
-#[allow(clippy::large_enum_variant)]
 enum Ctrl {
     Ready(Chan<Sys, tcp::server::Ready>),
-    Connecting(Chan<Sys, tcp::server::Connecting>, Connect, u64),
-    Resolving(Chan<Sys, tcp::server::Resolving>, Resolve, u64),
+    Connecting(Chan<Sys, tcp::server::Connecting>, ConnectReq),
+    Resolving(Chan<Sys, tcp::server::Resolving>, ResolveReq),
     Gone,
 }
 
-/// Un pedido de conexión.
-enum Connect {
-    /// Todavía sin dirección propia (esperando DHCP).
-    Waiting([u8; 4], u16),
-    Started(Conn),
+/// Un pedido de conexión en curso.
+struct ConnectReq {
+    addr: [u8; 4],
+    port: u16,
+    /// `None` mientras se espera la dirección.
+    conn: Option<Conn>,
+    /// Cuándo llegó el pedido.
+    t0: u64,
 }
 
-/// Un pedido de un nombre.
-// Hay uno solo y las cells no tienen heap: el nombre va adentro.
-#[allow(clippy::large_enum_variant)]
-enum Resolve {
-    /// Todavía sin servidor de nombres (esperando DHCP).
-    Waiting(Bytes<224>),
-    Asked(Query),
+/// Un pedido de nombre en curso.
+struct ResolveReq {
+    name: [u8; NAME_LEN],
+    len: usize,
+    /// Servidor pedido (`None`: el de la configuración).
+    server: Option<[u8; 4]>,
+    /// Si ya se preguntó (si no, se espera la dirección).
+    started: bool,
+    /// Cuándo llegó el pedido.
+    t0: u64,
+}
+
+/// Una dirección IPv4, para mostrarla.
+struct Ip([u8; 4]);
+
+impl core::fmt::Display for Ip {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let [a, b, c, d] = self.0;
+        write!(f, "{}.{}.{}.{}", a, b, c, d)
+    }
 }
 
 /// Una conexión establecida y su canal con el cliente.
@@ -111,26 +125,17 @@ fn main() -> i32 {
         println!("red: sin configuración");
         return 1;
     };
-    let mut raw = [0u8; netcfg::SIZE];
-    for (i, b) in raw.iter_mut().enumerate() {
-        *b = cfg.read_u8(i);
-    }
-    let Some(cfg) = NetConfig::decode(&raw) else {
-        println!("red: configuración inválida");
-        return 1;
+    let b = |i| cfg.read_u8(i);
+    let fixed = Ipv4Config {
+        addr: [b(0), b(1), b(2), b(3)],
+        prefix: b(4),
+        gateway: [b(5), b(6), b(7), b(8)],
+        dns: [b(9), b(10), b(11), b(12)],
     };
-    let seed = random_u64().unwrap_or_else(|| {
-        println!("red: sin números al azar; los identificadores de DNS y TCP se pueden adivinar");
-        clock_ns()
-    });
-    let setup = Setup {
-        fixed: cfg.fixed.map(|f| Ipv4Config {
-            addr: f.addr,
-            prefix: f.prefix,
-            gateway: f.gateway,
-        }),
-        dns: cfg.dns,
-        seed,
+    let setup = if fixed.addr == [0; 4] {
+        Setup::Dhcp
+    } else {
+        Setup::Static(fixed)
     };
     // Lo primero que manda el driver es la MAC.
     let (eth, mac) = match eth.recv() {
@@ -140,7 +145,16 @@ fn main() -> i32 {
             return 2;
         }
     };
-    let mut storage = Storage::default();
+    // La semilla de la pila (números de secuencia, identificadores de DHCP
+    // y DNS): si otro en la red la adivina, puede meter respuestas falsas.
+    let seed = match random_u64() {
+        Some(s) => s,
+        None => {
+            println!("red: sin números al azar del kernel; uso el reloj (débil)");
+            clock_ns()
+        }
+    };
+    let mut storage = Storage::new();
     let mut bufs = [[0u8; SOCK_BUF]; 2 * CONNS];
     let (rx, tx) = bufs.split_at_mut(CONNS);
     let (mut rx, mut tx) = (rx.iter_mut(), tx.iter_mut());
@@ -148,15 +162,14 @@ fn main() -> i32 {
         (Some(r), Some(t)) => (&mut r[..], &mut t[..]),
         _ => unreachable!(),
     });
-    let mut net = Net::new(mac, setup, &mut storage, buffers, now_ms());
-    match setup.fixed {
-        Some(f) => {
-            let [a, b2, c, d] = f.addr;
-            println!(
-                "red: lista en {}.{}.{}.{}/{} (fija; MTU {} bytes)",
-                a, b2, c, d, f.prefix, MTU
-            );
-        }
+    let mut net = Net::new(mac, setup, seed, &mut storage, buffers, now_ms());
+    match net.ipv4() {
+        Some(c) => println!(
+            "red: lista en {}/{} (MTU {} bytes)",
+            Ip(c.addr),
+            c.prefix,
+            MTU
+        ),
         None => println!("red: pido la dirección por DHCP (MTU {} bytes)", MTU),
     }
     match run(&mut net, eth, ctrl) {
@@ -176,6 +189,7 @@ fn run(net: &mut Net, eth: Eth, ctrl: Chan<Sys, tcp::server::Ready>) -> Result<(
     // Las tramas viajan en pedazos (`nsos_link::frag`).
     let mut inbound = frag::Reassembly::<{ frag::FRAME_MAX }>::new();
     let mut tag = 0u16;
+    let mut shown = net.ipv4();
     loop {
         // 1. Tramas de la red.
         loop {
@@ -196,12 +210,14 @@ fn run(net: &mut Net, eth: Eth, ctrl: Chan<Sys, tcp::server::Ready>) -> Result<(
                 Err(RecvError::Failed(e)) => return Err(e),
             }
         }
-        let before = net.status();
         net.poll(now_ms());
-        report(before, net.status());
+        if net.ipv4() != shown {
+            shown = net.ipv4();
+            show(shown);
+        }
 
-        // 2. Pedidos.
-        ctrl = request(net, ctrl, &mut slots)?;
+        // 2. Pedidos de conexión y de nombres.
+        ctrl = step(net, ctrl, &mut slots)?;
 
         // 3. Las conexiones.
         for slot in slots.iter_mut() {
@@ -257,8 +273,6 @@ fn run(net: &mut Net, eth: Eth, ctrl: Chan<Sys, tcp::server::Ready>) -> Result<(
             items[n] = wait_item(c.handle(), signals::READABLE | signals::PEER_CLOSED);
             n += 1;
         }
-        // Esperando a DHCP o a una respuesta: volver pronto a mirar.
-        let busy = matches!(ctrl, Ctrl::Connecting(..) | Ctrl::Resolving(..));
         for s in slots.iter().flatten() {
             if let Some(c) = &s.chan {
                 if s.out_len == 0 {
@@ -270,167 +284,160 @@ fn run(net: &mut Net, eth: Eth, ctrl: Chan<Sys, tcp::server::Ready>) -> Result<(
         let delay = net
             .poll_delay(now_ms())
             .map_or(TICK_NS, |ms| (ms * 1_000_000).min(TICK_NS));
-        let delay = if busy { delay.min(TICK_NS) } else { delay };
         let _ = wait(&mut items[..n], delay.max(1_000_000));
     }
 }
 
-/// Avisa por el registro cuando cambia la configuración (DHCP).
-fn report(before: Status, now: Status) {
-    if before == now {
-        return;
-    }
-    match now.addr {
-        Some(([a, b, c, d], p)) => {
-            let [g0, g1, g2, g3] = now.gateway.unwrap_or_default();
-            let [d0, d1, d2, d3] = now.dns.unwrap_or_default();
-            println!(
-                "red: {}.{}.{}.{}/{}, puerta de enlace {}.{}.{}.{}, nombres {}.{}.{}.{} ({})",
-                a,
-                b,
-                c,
-                d,
-                p,
-                g0,
-                g1,
-                g2,
-                g3,
-                d0,
-                d1,
-                d2,
-                d3,
-                if now.source == Source::Dhcp {
-                    "dirección por DHCP"
-                } else {
-                    "dirección fija"
-                }
-            );
-        }
-        None => println!("red: sin dirección"),
+/// Cuenta un cambio de configuración (de DHCP).
+fn show(cfg: Option<Ipv4Config>) {
+    match cfg {
+        Some(c) => println!(
+            "red: DHCP: {}/{}, puerta de enlace {}, DNS {}",
+            Ip(c.addr),
+            c.prefix,
+            Ip(c.gateway),
+            Ip(c.dns)
+        ),
+        None => println!("red: DHCP: sin dirección"),
     }
 }
 
-fn source(s: Source) -> u8 {
-    match s {
-        Source::None => tcp_source::NONE,
-        Source::Dhcp => tcp_source::DHCP,
-        Source::Fixed => tcp_source::FIXED,
-    }
-}
-
-fn not_found(e: ResolveError) -> u32 {
-    (match e {
-        ResolveError::Invalid => Error::InvalidArgs,
-        ResolveError::NoServer => Error::Unsupported,
-        ResolveError::Busy => Error::NoMemory,
-        ResolveError::NotFound => Error::PeerClosed,
-    }) as u32
-}
-
-/// Atiende el canal de pedidos: un pedido por vez.
-fn request(net: &mut Net, ctrl: Ctrl, slots: &mut [Option<Slot>; CONNS]) -> Result<Ctrl, Error> {
-    let now = now_ms();
+/// Atiende el canal de pedidos: toma uno nuevo o avanza el que está en
+/// curso. Nunca espera.
+fn step(net: &mut Net, ctrl: Ctrl, slots: &mut [Option<Slot>; CONNS]) -> Result<Ctrl, Error> {
     Ok(match ctrl {
         Ctrl::Ready(c) => match c.try_recv() {
             Ok(tcp::server::recv::Ready::Connect(c, m)) => {
-                Ctrl::Connecting(c, Connect::Waiting(m.addr, m.port), now)
+                let req = ConnectReq {
+                    addr: m.addr,
+                    port: m.port,
+                    conn: None,
+                    t0: now_ms(),
+                };
+                connecting(net, c, req, slots)?
             }
             Ok(tcp::server::recv::Ready::Resolve(c, m)) => {
-                Ctrl::Resolving(c, Resolve::Waiting(m.name), now)
-            }
-            Ok(tcp::server::recv::Ready::Info(c, _)) => {
-                let st = net.status();
-                let (addr, prefix) = st.addr.unwrap_or_default();
-                Ctrl::Ready(c.send(tcp::Config {
-                    addr,
-                    prefix,
-                    gateway: st.gateway.unwrap_or_default(),
-                    dns: st.dns.unwrap_or_default(),
-                    source: source(st.source),
-                    dns_source: source(st.dns_source),
-                })?)
+                let n = m.name.as_slice();
+                let mut name = [0u8; NAME_LEN];
+                name[..n.len()].copy_from_slice(n);
+                let req = ResolveReq {
+                    name,
+                    len: n.len(),
+                    server: Some(m.server).filter(|s| *s != [0; 4]),
+                    started: false,
+                    t0: now_ms(),
+                };
+                resolving(net, c, req)?
             }
             Err(RecvError::Violation { chan, .. }) => Ctrl::Ready(chan),
             Err(RecvError::WouldBlock(c)) => Ctrl::Ready(c),
             Err(RecvError::Failed(_)) => Ctrl::Gone,
         },
-        Ctrl::Connecting(c, Connect::Waiting(addr, port), t0) => {
-            let refuse = |c: Chan<Sys, tcp::server::Connecting>, e: Error| {
-                c.send(tcp::Refused { code: e as u32 }).map(Ctrl::Ready)
-            };
-            if net.status().addr.is_none() {
-                if now - t0 > CONNECT_TIMEOUT_MS {
-                    refuse(c, Error::TimedOut)?
-                } else {
-                    Ctrl::Connecting(c, Connect::Waiting(addr, port), t0)
-                }
+        Ctrl::Connecting(c, req) => connecting(net, c, req, slots)?,
+        Ctrl::Resolving(c, req) => resolving(net, c, req)?,
+        Ctrl::Gone => Ctrl::Gone,
+    })
+}
+
+/// Un pedido de conexión: espera la dirección, conecta y contesta.
+fn connecting(
+    net: &mut Net,
+    c: Chan<Sys, tcp::server::Connecting>,
+    mut req: ConnectReq,
+    slots: &mut [Option<Slot>; CONNS],
+) -> Result<Ctrl, Error> {
+    let refuse = |c: Chan<Sys, tcp::server::Connecting>, e: Error| {
+        c.send(tcp::Refused { code: e as u32 }).map(Ctrl::Ready)
+    };
+    let late = now_ms().saturating_sub(req.t0) > CONNECT_TIMEOUT_MS;
+    let Some(conn) = req.conn else {
+        if net.ipv4().is_none() {
+            return if late {
+                refuse(c, Error::TimedOut)
             } else {
-                match net.connect(addr, port) {
-                    Some(conn) => Ctrl::Connecting(c, Connect::Started(conn), t0),
-                    None => refuse(c, Error::NoMemory)?,
+                Ok(Ctrl::Connecting(c, req))
+            };
+        }
+        return match net.connect(req.addr, req.port) {
+            Some(conn) => {
+                req.conn = Some(conn);
+                Ok(Ctrl::Connecting(c, req))
+            }
+            None => refuse(c, Error::NoMemory),
+        };
+    };
+    match net.state(conn) {
+        ConnState::Open | ConnState::PeerClosed => {
+            let free = slots.iter().position(|s| s.is_none());
+            match (free, tcp_data::pair(Sys)) {
+                (Some(i), Ok((client, server))) => {
+                    slots[i] = Some(Slot {
+                        conn,
+                        chan: Some(server),
+                        out: [0; MAX_DATA],
+                        out_len: 0,
+                    });
+                    Ok(Ctrl::Ready(c.send(tcp::Connected {
+                        data: client.into_endpoint(),
+                    })?))
+                }
+                _ => {
+                    net.release(conn);
+                    refuse(c, Error::NoMemory)
                 }
             }
         }
-        Ctrl::Connecting(c, Connect::Started(conn), t0) => match net.state(conn) {
-            ConnState::Open | ConnState::PeerClosed => {
-                let free = slots.iter().position(|s| s.is_none());
-                match (free, tcp_data::pair(Sys)) {
-                    (Some(i), Ok((client, server))) => {
-                        slots[i] = Some(Slot {
-                            conn,
-                            chan: Some(server),
-                            out: [0; MAX_DATA],
-                            out_len: 0,
-                        });
-                        Ctrl::Ready(c.send(tcp::Connected {
-                            data: client.into_endpoint(),
-                        })?)
-                    }
-                    _ => {
-                        net.release(conn);
-                        Ctrl::Ready(c.send(tcp::Refused {
-                            code: Error::NoMemory as u32,
-                        })?)
-                    }
-                }
+        ConnState::Closed => {
+            net.release(conn);
+            refuse(c, Error::PeerClosed)
+        }
+        ConnState::Connecting if late => {
+            net.release(conn);
+            refuse(c, Error::TimedOut)
+        }
+        ConnState::Connecting => Ok(Ctrl::Connecting(c, req)),
+    }
+}
+
+/// Un pedido de nombre: espera la dirección, pregunta y contesta.
+fn resolving(
+    net: &mut Net,
+    c: Chan<Sys, tcp::server::Resolving>,
+    mut req: ResolveReq,
+) -> Result<Ctrl, Error> {
+    let fail = |c: Chan<Sys, tcp::server::Resolving>, code: u32| {
+        c.send(tcp::Unresolved { code }).map(Ctrl::Ready)
+    };
+    let late = now_ms().saturating_sub(req.t0) > RESOLVE_TIMEOUT_MS;
+    if !req.started {
+        if net.ipv4().is_none() && !late {
+            return Ok(Ctrl::Resolving(c, req));
+        }
+        return match net.resolve(&req.name[..req.len], req.server) {
+            Ok(()) => {
+                req.started = true;
+                Ok(Ctrl::Resolving(c, req))
             }
-            ConnState::Closed => {
-                net.release(conn);
-                Ctrl::Ready(c.send(tcp::Refused {
-                    code: Error::PeerClosed as u32,
-                })?)
-            }
-            ConnState::Connecting if now - t0 > CONNECT_TIMEOUT_MS => {
-                net.release(conn);
-                Ctrl::Ready(c.send(tcp::Refused {
-                    code: Error::TimedOut as u32,
-                })?)
-            }
-            ConnState::Connecting => Ctrl::Connecting(c, Connect::Started(conn), t0),
-        },
-        Ctrl::Resolving(c, Resolve::Waiting(name), t0) => match net.resolve(name.as_slice()) {
-            Ok(q) => Ctrl::Resolving(c, Resolve::Asked(q), t0),
-            // Sin servidor todavía: si DHCP puede darlo, se espera.
-            Err(ResolveError::NoServer)
-                if net.status().dns_source == Source::None && now - t0 <= RESOLVE_TIMEOUT_MS =>
-            {
-                Ctrl::Resolving(c, Resolve::Waiting(name), t0)
-            }
-            Err(e) => Ctrl::Ready(c.send(tcp::NotFound { code: not_found(e) })?),
-        },
-        Ctrl::Resolving(c, Resolve::Asked(q), t0) => match net.query_result(q) {
-            Ok(Ok(addr)) => Ctrl::Ready(c.send(tcp::Resolved { addr })?),
-            Ok(Err(e)) => Ctrl::Ready(c.send(tcp::NotFound { code: not_found(e) })?),
-            Err(q) if now - t0 > RESOLVE_TIMEOUT_MS => {
-                net.cancel(q);
-                Ctrl::Ready(c.send(tcp::NotFound {
-                    code: Error::TimedOut as u32,
-                })?)
-            }
-            Err(q) => Ctrl::Resolving(c, Resolve::Asked(q), t0),
-        },
-        Ctrl::Gone => Ctrl::Gone,
-    })
+            Err(e) => fail(
+                c,
+                match e {
+                    ResolveError::BadName => Error::InvalidArgs,
+                    ResolveError::NoServer => Error::Unsupported,
+                    ResolveError::NoAddress => Error::TimedOut,
+                    ResolveError::Busy => Error::NoMemory,
+                } as u32,
+            ),
+        };
+    }
+    match net.lookup() {
+        Lookup::Found(addr) => Ok(Ctrl::Ready(c.send(tcp::Resolved { addr })?)),
+        Lookup::NotFound | Lookup::Idle => fail(c, 0),
+        Lookup::Pending if late => {
+            net.cancel_resolve();
+            fail(c, Error::TimedOut as u32)
+        }
+        Lookup::Pending => Ok(Ctrl::Resolving(c, req)),
+    }
 }
 
 /// Lleva bytes entre la conexión y el canal del cliente, sin esperar.

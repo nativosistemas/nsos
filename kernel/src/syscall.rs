@@ -36,7 +36,17 @@ pub fn handle(f: &mut TrapFrame) {
             drop(cell);
             sched::exit();
         }
-        Some(s) => dispatch(s, &cell, args),
+        Some(s) => {
+            // Medición del lock grande (`smp::max_syscall`): cuánto tarda
+            // cada syscall, si no cedió la CPU en el medio.
+            let t0 = crate::arch::time::now_ns();
+            let sw = sched::switches();
+            let r = dispatch(s, &cell, args);
+            if sched::switches() == sw {
+                crate::smp::note_syscall(s as u64, crate::arch::time::now_ns().saturating_sub(t0));
+            }
+            r
+        }
     };
     f.set_syscall_ret(encode_ret(r) as u64);
 }
@@ -50,7 +60,7 @@ fn dispatch(s: Syscall, cell: &Arc<Cell>, a: [u64; 4]) -> SysResult<u64> {
             crate::arch::yield_now();
             Ok(0)
         }
-        Syscall::ClockMonotonic => Ok(crate::arch::time::now_ns()),
+        Syscall::ClockMonotonic => clock(cell, a0),
         Syscall::Random => random(cell, a0, a1),
         Syscall::CapDup => {
             let mask = Rights::from_bits(a1 as u32).ok_or(Error::InvalidArgs)?;
@@ -106,6 +116,22 @@ fn dispatch(s: Syscall, cell: &Arc<Cell>, a: [u64; 4]) -> SysResult<u64> {
     }
 }
 
+/// `clock_monotonic(h)`: con `h` = 0, el tiempo redondeado al grano grueso
+/// (`kcore::clock`); con una capacidad `Clock` con `READ`, en nanosegundos.
+/// Un handle que no es eso es un error y no el valor grueso: así una cell
+/// que cree tener el reloj fino se entera de que no lo tiene.
+fn clock(cell: &Cell, h: u64) -> SysResult<u64> {
+    if h == 0 {
+        return Ok(nsos_kcore::clock::coarse(crate::arch::time::now_ns()));
+    }
+    let h = u32::try_from(h).map_err(|_| Error::InvalidArgs)?;
+    let cs = cell.cspace.lock();
+    match cs.get_with(CapHandle(h), Rights::READ)?.object {
+        KObject::Clock => Ok(crate::arch::time::now_ns()),
+        _ => Err(Error::WrongType),
+    }
+}
+
 fn random(cell: &Cell, ptr: u64, len: u64) -> SysResult<u64> {
     let len = usize::try_from(len).map_err(|_| Error::InvalidArgs)?;
     if len > nsos_abi::syscall::MAX_RANDOM {
@@ -133,12 +159,18 @@ fn debug_log(cell: &Cell, ptr: u64, len: u64) -> SysResult<u64> {
     // apagadas. Si el búfer está lleno, la cell espera dormida.
     use core::sync::atomic::Ordering::Relaxed;
     loop {
-        let (t0, b0) = (crate::arch::time::now_ns(), crate::console::uart_bytes());
+        // Sin dormir entre las dos lecturas (`log_or_wait` devuelve `false`
+        // si duerme), la syscall no cambia de núcleo: el contador es el de
+        // este núcleo, y lo que escriba la consola en otro no cuenta.
+        let (t0, b0) = (
+            crate::arch::time::now_ns(),
+            crate::console::uart_bytes_here(),
+        );
         let parts: [&[u8]; 4] = [b"[", cell.name.as_bytes(), b"] ", text.as_bytes()];
         if crate::console::log_or_wait(&parts) {
             let dt = crate::arch::time::now_ns().saturating_sub(t0);
             DEBUG_LOG_MAX_NS.fetch_max(dt, Relaxed);
-            DEBUG_LOG_UART_MAX.fetch_max(crate::console::uart_bytes() - b0, Relaxed);
+            DEBUG_LOG_UART_MAX.fetch_max(crate::console::uart_bytes_here() - b0, Relaxed);
             return Ok(0);
         }
         sleep(cell)?;
@@ -292,7 +324,7 @@ fn cell_status(cell: &Cell, h: CapHandle, out: u64, fl: u64) -> SysResult<u64> {
     let wait = fl & flags::NONBLOCK == 0;
     let target = target_cell(cell, h, if wait { Rights::WAIT } else { Rights::NONE })?;
     let st = loop {
-        match target.exit_status(wait) {
+        match target.exit_status(wait)? {
             Some(st) => break Some(st),
             None if wait => sleep(cell)?,
             None => break None,
@@ -338,7 +370,7 @@ fn mem_create(cell: &Cell, size: u64, fl: u64) -> SysResult<u64> {
         return Err(Error::InvalidArgs);
     }
     let pages = size.div_ceil(crate::arch::paging::PAGE_SIZE) as usize;
-    let obj = cell::MemObj::new(pages, cell.account.clone()).ok_or(Error::NoMemory)?;
+    let obj = cell::MemObj::new_unlocked(pages, cell.account.clone()).ok_or(Error::NoMemory)?;
     let h = cell.cspace.lock().insert(Cap {
         object: KObject::Memory(obj),
         rights: cell::MEM_RIGHTS,
@@ -604,8 +636,9 @@ fn recv_msg(
 /// mitades: `0` no espera nunca, `WAIT_FOREVER` no vence.
 ///
 /// No agrega pasos al modelo de IPC: es un `send` seguido de un `recv` en el
-/// mismo extremo (`Sys.call_inv`). Si el envío falla, no se mandó nada; si
-/// falla la espera de la respuesta (`TimedOut`, `PeerClosed`, cell muerta), el
+/// mismo extremo (`Sys.call_inv`). Entre los dos le pasa la CPU al servidor
+/// que despertó el pedido (*handoff*, ver `sched::handoff_arm`). Si el envío
+/// falla, no se mandó nada; si falla la espera de la respuesta (`TimedOut`, `PeerClosed`, cell muerta), el
 /// pedido **ya** se mandó. La respuesta es el próximo mensaje que llegue a
 /// `h`: quien quiera emparejar pedidos y respuestas lo hace en el protocolo.
 /// No se puede adjuntar el propio `h` (`InvalidArgs`).
@@ -621,8 +654,13 @@ fn channel_call(cell: &Cell, h: CapHandle, uptr: u64, timeout: u64) -> SysResult
         return Err(Error::InvalidArgs);
     }
     let ep = endpoint(cell, h, Rights::SEND | Rights::RECV)?;
-    send_msg(cell, h, &msg, deadline)?;
-    recv_msg(cell, &ep, uptr, deadline).map(|_| 0)
+    // Handoff: el servidor que despierte el pedido corre en cuanto este hilo
+    // se bloquee esperando la respuesta (si tiene derecho a la CPU).
+    sched::handoff_arm();
+    let r = send_msg(cell, h, &msg, deadline)
+        .and_then(|_| recv_msg(cell, &ep, uptr, deadline).map(|_| 0));
+    sched::handoff_disarm();
+    r
 }
 
 /// Objeto que se puede esperar con `wait`.
@@ -635,12 +673,13 @@ enum Watched {
 impl Watched {
     /// Paso `scan` del modelo (`verification/lean/Nsos/Wait.lean`): señales
     /// activas y, si `register`, el hilo queda anotado en las pedidas.
-    fn watch(&self, wanted: u32, register: bool) -> u32 {
-        match self {
-            Watched::Channel(e) => e.watch(wanted, register),
-            Watched::Cell(c) => nsos_kcore::wait::cell_signals(c.watch_exit(register)),
-            Watched::Irq(i) => nsos_kcore::wait::irq_signals(i.watch(register)),
-        }
+    /// `NoMemory` si no le alcanza para pagar un registro (`waitlist`).
+    fn watch(&self, wanted: u32, register: bool) -> SysResult<u32> {
+        Ok(match self {
+            Watched::Channel(e) => e.watch(wanted, register)?,
+            Watched::Cell(c) => nsos_kcore::wait::cell_signals(c.watch_exit(register)?),
+            Watched::Irq(i) => nsos_kcore::wait::irq_signals(i.watch(register)?),
+        })
     }
 }
 
@@ -697,11 +736,26 @@ fn wait(cell: &Cell, uptr: u64, n: u64, timeout: u64) -> SysResult<u64> {
             sched::block_current(); // start
         }
         let mut ready = 0;
+        let mut failed = None;
         for (it, x) in items.iter_mut().zip(&watched) {
-            it.observed = x.watch(it.wanted, block); // scan
+            match x.watch(it.wanted, block) {
+                Ok(o) => it.observed = o, // scan
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
             if w::ready(it) {
                 ready += 1;
             }
+        }
+        if let Some(e) = failed {
+            // `fail`: sin plata para un registro, vuelve sin dormir (dormir
+            // sin estar anotado perdería el despertar).
+            if block {
+                sched::wake(sched::current());
+            }
+            break Err(e);
         }
         if ready > 0 || w::expired(deadline, crate::arch::time::now_ns()) {
             if block {

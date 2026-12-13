@@ -4,6 +4,7 @@
 //! compite por la CPU. Capacidades de arranque (imágenes):
 //! 1. `pong`, servidor de eco.
 //! 2. `fragil`, que termina sola en cuanto ve su canal cerrado.
+//! 3. El reloj fino (`Clock`): sin él, `clock_monotonic` redondea a 1 ms.
 //!
 //! Medidas, impresas como `bench: nombre_unidad = valor`:
 //! * `ipc_ida_y_vuelta_ns`: `ECHO` a `pong` y su respuesta (`send` + `recv`).
@@ -16,11 +17,10 @@
 #![no_main]
 #![deny(unsafe_code)]
 
-use nsos_rt::abi::syscall::Syscall;
 use nsos_rt::abi::{CapHandle, Error, Message, Rights};
 use nsos_rt::{
     bootstrap, cap_drop, cell_spawn, cell_status, channel_call, channel_create, channel_create_for,
-    channel_recv, channel_send, mem_create, mem_map, mem_unmap, println, raw_syscall,
+    channel_recv, channel_send, clock_fine_ns, mem_create, mem_map, mem_unmap, println,
 };
 
 const ECHO: u64 = 1;
@@ -33,8 +33,9 @@ const MEM_SIZE: usize = 64 * 1024;
 
 nsos_rt::entry!(main);
 
+/// Reloj fino; `main` ya comprobó que la capacidad anda.
 fn now_ns() -> u64 {
-    raw_syscall(Syscall::ClockMonotonic as u64, 0, 0, 0, 0).max(0) as u64
+    clock_fine_ns(bootstrap(3)).unwrap_or(0)
 }
 
 /// Ida y vuelta a `pong`: con `send` + `recv`, o con `channel_call`.
@@ -95,6 +96,10 @@ fn memory() -> Result<u64, Error> {
 }
 
 fn main() -> i32 {
+    if let Err(e) = clock_fine_ns(bootstrap(3)) {
+        println!("bench: sin el reloj fino: {:?}", e);
+        return 1;
+    }
     let results = [
         ("ipc_ida_y_vuelta_ns", ipc(bootstrap(1), false)),
         ("ipc_call_ns", ipc(bootstrap(1), true)),

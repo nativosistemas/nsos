@@ -23,11 +23,13 @@ mod pci;
 mod quota;
 mod random;
 mod sched;
+mod smp;
 mod sync;
 mod syscall;
 mod terminal;
 mod trap;
 mod usercopy;
+mod waitlist;
 
 use arch::cpu;
 use boot::limine::{self, MemKind};
@@ -139,6 +141,8 @@ extern "C" fn kmain() -> ! {
     sched::init();
     // Desde acá la consola escribe por el búfer y su hilo (`console`).
     console::start();
+    // Los demás núcleos (`nosmp`: solo este).
+    smp::start(!has_flag("nosmp"));
     cpu::enable_interrupts();
 
     let boot_us = arch::time::counter_ns(arch::time::counter() - t_start) / 1000;
@@ -228,7 +232,7 @@ extern "C" fn kmain() -> ! {
         // Lo último que escribió la consola, antes de apagar.
         let t0 = arch::time::now_ns();
         while !terminal::done() && arch::time::now_ns() - t0 < 1_000_000_000 {
-            cpu::wait_for_interrupt();
+            crate::smp::idle();
         }
         let ok = cell::EXITS
             .lock()
@@ -253,10 +257,16 @@ extern "C" fn kmain() -> ! {
     if has_flag("test-exit") {
         let ok = ktest::run() & ktest::run_cells();
         kprintln!(
-            "sched: {} cambios de contexto, {} ticks",
+            "sched: {} cambios de contexto, {} handoffs, {} ticks",
             sched::switches(),
+            sched::handoffs(),
             arch::time::ticks()
         );
+        let mut line = alloc::string::String::from("sched: hilos del kernel:");
+        for (name, ns) in sched::kernel_times() {
+            line.push_str(&alloc::format!(" {} {} ms", name, ns / 1_000_000));
+        }
+        kprintln!("{}", line);
         arch::qemu_exit(if ok {
             arch::QemuExit::Success
         } else {
@@ -278,7 +288,7 @@ extern "C" fn kmain() -> ! {
 
     // Este contexto es ahora el hilo idle.
     loop {
-        cpu::wait_for_interrupt();
+        crate::smp::idle();
     }
 }
 
@@ -321,20 +331,11 @@ pub fn boot_console() -> Result<(), &'static str> {
 /// Placa de red virtio.
 pub const VIRTIO_NET: (u16, u16) = (0x1AF4, 0x1000);
 
-/// Configuración de `red` (`nsos_abi::netcfg`): por DHCP, salvo lo que
-/// fije la línea de comandos (`ip=a.b.c.d/n[,puerta]`, `dns=a.b.c.d`). Un
-/// valor mal escrito se avisa y no se usa.
-fn net_config() -> [u8; nsos_abi::netcfg::SIZE] {
-    use nsos_abi::netcfg::{Arg, NetConfig};
-    let cmdline = limine::CMDLINE.response().map(|c| c.as_str()).unwrap_or("");
-    let mut cfg = NetConfig::default();
-    for arg in cmdline.split_whitespace() {
-        if cfg.parse_arg(arg) == Arg::Invalid {
-            kprintln!("red: \"{}\" está mal escrito; no lo uso", arg);
-        }
-    }
-    cfg.encode()
-}
+/// Configuración IPv4 de `red`: dirección (4 bytes), prefijo (1), puerta
+/// de enlace (4) y servidor DNS (4). Con la dirección en `0.0.0.0`, `red`
+/// pide todo por DHCP (en la red de usuario de QEMU: 10.0.2.15/24, puerta de
+/// enlace 10.0.2.2, DNS 10.0.2.3). Ver `docs/red.md`.
+const NET_CONFIG: [u8; 13] = [0; 13];
 
 /// Si hay una placa virtio-net, arranca su driver (`virtnet`, tramas
 /// crudas: flujo `eth`) y la cell `red` (TCP/IP), y devuelve el extremo del
@@ -366,9 +367,7 @@ fn boot_network() -> Result<Option<alloc::sync::Arc<cell::Endpoint>>, &'static s
     let (eth_drv, eth_red) = cell::channel_create(eth::ID);
     let (tcp_red, tcp_user) = cell::channel_create(tcp::ID);
     let config = Cap {
-        object: cell::KObject::Memory(
-            cell::MemObj::from_bytes(&net_config()).ok_or("sin memoria")?,
-        ),
+        object: cell::KObject::Memory(cell::MemObj::from_bytes(&NET_CONFIG).ok_or("sin memoria")?),
         rights: nsos_abi::Rights::READ,
     };
     let virtnet = module("virtnet").ok_or("falta el módulo virtnet")?;
@@ -414,7 +413,14 @@ pub fn boot_demo_cells() -> Result<(), &'static str> {
     let desmapeo = module("desmapeo").ok_or("falta el módulo desmapeo")?;
     cell::spawn("desmapeo", desmapeo, alloc::vec![]).map_err(report)?;
     let sellada = module("sellada").ok_or("falta el módulo sellada")?;
-    cell::spawn("sellada", sellada, alloc::vec![]).map_err(report)?;
+    // `sellada` usa una sola página de memoria y `reloj` ninguna: con la
+    // cuota chica, la demo sigue entrando en la memoria del kernel de la
+    // máquina de 256 MiB arrancada por UEFI (16 MiB para las cells; con
+    // `reloj` y `sellada` en la cuota de arranque, `hola` no arrancaba).
+    cell::spawn_with_quota("sellada", sellada, alloc::vec![], SMALL_QUOTA).map_err(report)?;
+    let reloj = module("reloj").ok_or("falta el módulo reloj")?;
+    cell::spawn_with_quota("reloj", reloj, alloc::vec![cell::clock_cap()], SMALL_QUOTA)
+        .map_err(report)?;
     let glotona = module("glotona").ok_or("falta el módulo glotona")?;
     cell::spawn_with_quota("glotona", glotona, alloc::vec![], GLOTONA_QUOTA).map_err(report)?;
     // Reservas de CPU: `puntual` con reserva y varias `acaparadora` sin
@@ -425,7 +431,9 @@ pub fn boot_demo_cells() -> Result<(), &'static str> {
             .map_err(report)?;
     }
     let puntual = module("puntual").ok_or("falta el módulo puntual")?;
-    cell::spawn_with_reserve("puntual", puntual, alloc::vec![], SMALL_QUOTA, PUNTUAL_CPU)
+    // `puntual` mide huecos de 200 µs: necesita el reloj fino.
+    let clock = alloc::vec![cell::clock_cap()];
+    cell::spawn_with_reserve("puntual", puntual, clock, SMALL_QUOTA, PUNTUAL_CPU)
         .map_err(report)?;
     let parlanchina = module("parlanchina").ok_or("falta el módulo parlanchina")?;
     cell::spawn_with_quota("parlanchina", parlanchina, alloc::vec![], SMALL_QUOTA)

@@ -474,10 +474,9 @@ contract! {
 }
 
 contract! {
-    /// Un cliente ↔ la cell `red`: pedir conexiones TCP, resolver nombres y
-    /// ver la configuración de la red, un pedido por vez (`Contract.tcp`).
-    /// Cada conexión es un canal `tcp_data` aparte, que llega en
-    /// `Connected`.
+    /// Un cliente ↔ la cell `red`: pedir conexiones TCP y resolver nombres
+    /// por DNS, de a un pedido (`Contract.tcp`). Cada conexión es un canal
+    /// `tcp_data` aparte, que llega en `Connected`.
     pub contract tcp {
         messages {
             /// Conectarse a `addr:port` (IPv4).
@@ -497,61 +496,34 @@ contract! {
                 /// Por qué (`Error` del ABI).
                 code: u32,
             },
-            /// La dirección IPv4 de un nombre (por DNS).
+            /// La dirección IPv4 de un nombre (`nsos.ar`), por DNS.
             Resolve(4) {
-                /// El nombre, en ASCII (`nsos_tcpip::name::valid`).
-                name: Bytes<224>,
+                /// Servidor DNS al que preguntar; `0.0.0.0` es el de la
+                /// configuración (el que dio DHCP).
+                server: [u8; 4],
+                /// El nombre, en ASCII: letras, dígitos, `-` y `.` (va al
+                /// final: `Bytes` toma el resto del mensaje).
+                name: Bytes<200>,
             },
             /// La dirección del nombre.
             Resolved(5) {
                 /// Dirección IPv4.
                 addr: [u8; 4],
             },
-            /// El nombre no se pudo resolver.
-            NotFound(6) {
-                /// Por qué (`Error` del ABI): `InvalidArgs` si el nombre no
-                /// es válido, `Unsupported` si no hay servidor de nombres,
-                /// `PeerClosed` si el servidor dijo que no existe, no tiene
-                /// dirección IPv4 o no contestó, `TimedOut` si se cumplió el
-                /// plazo de `red`.
+            /// No se pudo resolver.
+            Unresolved(6) {
+                /// Por qué: `0` si el servidor no lo conoce o no contestó, o
+                /// un `Error` del ABI (`InvalidArgs`: nombre inválido;
+                /// `Unsupported`: no hay servidor DNS; `TimedOut`: no hay
+                /// dirección todavía).
                 code: u32,
-            },
-            /// Pedir la configuración de la red.
-            Info(7) {},
-            /// La configuración de la red.
-            Config(8) {
-                /// Dirección IPv4 (ceros si todavía no hay).
-                addr: [u8; 4],
-                /// Largo del prefijo.
-                prefix: u8,
-                /// Puerta de enlace (ceros si no hay).
-                gateway: [u8; 4],
-                /// Servidor de nombres (ceros si no hay).
-                dns: [u8; 4],
-                /// De dónde salió la dirección: `NONE`, `DHCP`
-                /// o `FIXED` de [`tcp_source`].
-                source: u8,
-                /// De dónde salió el servidor de nombres (los mismos
-                /// valores).
-                dns_source: u8,
             },
         }
         start Ready;
-        client Ready { Connect => Connecting, Resolve => Resolving, Info => Asking }
+        client Ready { Connect => Connecting, Resolve => Resolving }
         server Connecting { Connected => Ready, Refused => Ready }
-        server Resolving { Resolved => Ready, NotFound => Ready }
-        server Asking { Config => Ready }
+        server Resolving { Resolved => Ready, Unresolved => Ready }
     }
-}
-
-/// De dónde salió un dato de [`tcp::Config`].
-pub mod tcp_source {
-    /// Todavía no hay (por ejemplo, esperando DHCP).
-    pub const NONE: u8 = 0;
-    /// Del servidor DHCP.
-    pub const DHCP: u8 = 1;
-    /// Fijo, de la línea de comandos del kernel (`ip=`, `dns=`).
-    pub const FIXED: u8 = 2;
 }
 
 contract! {

@@ -37,10 +37,14 @@ de lo ya hecho está en el [historial](historial.md).
 1. Raspberry Pi 4: probar en la placa (guía en
    [`raspberry-pi.md`](raspberry-pi.md)) y, después, el PCIe de la Pi (USB) y
    la Ethernet (GENET). La Pi 5 después.
-2. Red: SSH desde la consola, DHCP y DNS ya andan ([ssh.md](ssh.md),
-   [red.md](red.md)). Sigue guardar las claves de los servidores
+2. Red: SSH desde la consola ([ssh.md](ssh.md)), DHCP y DNS
+   ([red.md](red.md)) ya andan. Sigue guardar las claves de los servidores
    (`known_hosts`) en el almacén.
-3. Handoff y SMP.
+3. SMP: el kernel corre en un núcleo a la vez (un lock grande, ver
+   [historial](historial.md)). Sigue: locks más finos donde el lock grande
+   se note, avisos entre núcleos (IPI) para que un hilo despertado no
+   espere el próximo tick de un núcleo libre, e interrupciones de
+   dispositivos repartidas entre núcleos.
 
 ## Riesgos
 

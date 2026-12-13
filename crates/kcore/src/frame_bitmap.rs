@@ -36,6 +36,12 @@ fn next_start(used: usize, align: usize) -> usize {
     (used + 1).next_multiple_of(align)
 }
 
+/// Bits `[a, b)` de una palabra, con `a < b <= 64`.
+fn bit_range(a: usize, b: usize) -> u64 {
+    let below_b = if b >= 64 { u64::MAX } else { (1 << b) - 1 };
+    below_b & (u64::MAX << a)
+}
+
 /// Bitmap de marcos físicos sobre un almacenamiento prestado.
 pub struct FrameBitmap<'a> {
     bits: &'a mut [u64],
@@ -156,9 +162,22 @@ impl<'a> FrameBitmap<'a> {
         None
     }
 
-    /// El último marco ocupado de `[f, f+n)`, si hay alguno.
+    /// El último marco ocupado de `[f, f+n)`, si hay alguno. Recorre de a
+    /// palabras: marco a marco, con mucha memoria fragmentada, la búsqueda
+    /// de `alloc_contiguous` llegó a tener las interrupciones apagadas
+    /// (dentro del lock del allocador) 140 ms en QEMU sin KVM.
     fn last_used(&self, f: usize, n: usize) -> Option<usize> {
-        (f..f + n).rev().find(|&g| self.is_used(g))
+        let mut hi = f + n; // falta mirar `[f, hi)`
+        while hi > f {
+            let w = (hi - 1) / 64;
+            let lo = (w * 64).max(f);
+            let m = self.bits[w] & bit_range(lo - w * 64, hi - w * 64);
+            if m != 0 {
+                return Some(w * 64 + 63 - m.leading_zeros() as usize);
+            }
+            hi = lo;
+        }
+        None
     }
 
     /// Libera un marco.
@@ -325,13 +344,14 @@ mod proofs {
     /// la ventana) todo está libre. Saltar a `next_start` desde ahí no
     /// saltea ningún comienzo posible: todo comienzo hasta `used` contiene
     /// a `used`.
+    /// Con cualquier ventana de hasta 128 marcos: recorre de a palabras.
     #[kani::proof]
     #[kani::unwind(5)]
     fn last_used_any() {
         let mut bits: [u64; W] = kani::any();
         let b = any_state(&mut bits, W * 64);
         let (f, n): (usize, usize) = (kani::any(), kani::any());
-        kani::assume(n <= 3 && f <= b.nframes && n <= b.nframes - f);
+        kani::assume(f <= b.nframes && n <= b.nframes - f);
         match b.last_used(f, n) {
             None => assert!((0..W).all(|w| b.bits[w] & range(w, f, f + n) == 0)),
             Some(u) => {
@@ -435,6 +455,33 @@ mod tests {
 
     fn make(nframes: usize) -> Vec<u64> {
         vec![0; FrameBitmap::words_for(nframes)]
+    }
+
+    /// `last_used` de a palabras da lo mismo que marco a marco, con
+    /// ventanas de todo tamaño sobre bitmaps seudoaleatorios.
+    #[test]
+    fn last_used_matches_naive() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..200 {
+            let nframes = 200;
+            let mut bits = make(nframes);
+            let mut b = FrameBitmap::new(&mut bits, nframes);
+            b.release_region(0, nframes as u64 * FRAME_SIZE);
+            for f in 0..nframes {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if x.is_multiple_of(9) {
+                    b.mark(f, f + 1, true);
+                }
+            }
+            for f in 0..=nframes {
+                for n in 0..=nframes - f {
+                    let naive = (f..f + n).rev().find(|&g| b.is_used(g));
+                    assert_eq!(b.last_used(f, n), naive, "f={f} n={n}");
+                }
+            }
+        }
     }
 
     #[test]

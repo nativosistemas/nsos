@@ -276,13 +276,39 @@ pub fn harden() {
     if smap {
         cr4 |= 1 << 21;
     }
-    // SAFETY: solo se activan bits que CPUID reporta; ninguno afecta al
-    // kernel, que no ejecuta ni toca páginas de usuario.
+    // TSD: `rdtsc` y `rdtscp` desde ring 3 dan #GP. Las cells miden el tiempo
+    // con `clock_monotonic`, grueso sin la capacidad `Clock`
+    // (`docs/amenazas.md`, punto 1); con el TSC lo tendrían fino igual.
+    cr4 |= 1 << 2;
+    // SAFETY: SMEP y SMAP solo si CPUID los reporta, y TSD existe en toda
+    // CPU de 64 bits; ninguno afecta al kernel, que no ejecuta ni toca
+    // páginas de usuario y lee el TSC en ring 0.
     unsafe { cpu::write_cr4(cr4) };
     SMEP.store(smep, Ordering::Relaxed);
     SMAP.store(smap, Ordering::Relaxed);
     // PCID para KPTI (con la raíz del kernel cargada sin identificador).
     super::kpti::enable_pcid();
+}
+
+/// Lo mismo que [`harden`] en un núcleo secundario: las mismas protecciones
+/// que el BSP (los núcleos de un sistema son iguales).
+pub fn harden_ap() {
+    use super::cpu;
+    use core::sync::atomic::Ordering;
+    let mut cr4 = cpu::read_cr4() | (1 << 2);
+    if SMEP.load(Ordering::Relaxed) {
+        cr4 |= 1 << 20;
+    }
+    if SMAP.load(Ordering::Relaxed) {
+        cr4 |= 1 << 21;
+    }
+    if super::kpti::pcid() {
+        cr4 |= 1 << 17;
+    }
+    // SAFETY: las mismas que en `harden`, que ya las verificó con CPUID en el
+    // BSP; PCID con la raíz del kernel cargada sin identificador
+    // (`ap_entry`).
+    unsafe { cpu::write_cr4(cr4) };
 }
 
 /// Protecciones de la CPU contra el kernel tocando páginas de cells:

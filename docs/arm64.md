@@ -120,7 +120,7 @@ entra en Kani; lo cubren tests en el host con árboles alterados.
 * `SCTLR_EL1.UMA` = 0: una cell no puede enmascarar interrupciones.
 * `CNTKCTL_EL1` = 0: una cell no puede leer ni programar los timers (no
   frena el del scheduler; tampoco tiene un reloj de alta resolución propio:
-  usa `clock_monotonic`).
+  usa `clock_monotonic`, que sin la capacidad `Clock` da múltiplos de 1 ms).
 * `CPACR_EL1.FPEN` = 0: cualquier instrucción FP/SIMD es una excepción (en
   una cell, la termina).
 * `SCTLR_EL1.SPAN` = 0: PAN se vuelve a poner en cada excepción.
@@ -160,4 +160,4 @@ del firmware) está en [raspberry-pi.md](raspberry-pi.md).
   el kernel lo avisa al arrancar y el DMA queda sin restricciones, como en
   una máquina x86_64 sin IOMMU.
 * **Pendiente también**: el controlador PCIe de la Pi, lector de FAT32
-  para la SD, SMP. El RNG200 de la Pi 4 está sin probar en la placa.
+  para la SD. El RNG200 de la Pi 4 está sin probar en la placa.

@@ -14,7 +14,6 @@
 pub mod cap;
 pub mod error;
 pub mod msg;
-pub mod netcfg;
 pub mod syscall;
 
 pub use cap::{CapHandle, ObjectType, Rights};
