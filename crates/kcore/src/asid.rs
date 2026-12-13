@@ -334,4 +334,188 @@ mod proofs {
             }
         }
     }
+
+    // TEMPORAL (PR del SMP): variante para ubicar el contraejemplo de Kani.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn smp_tmp_b() {
+        const CPUS: usize = 2;
+        let mut a = [Asids::new(), Asids::new()];
+        let empty = Tlb {
+            root: 0,
+            fresh: true,
+        };
+        let mut kernel = [[empty; SLOTS]; CPUS];
+        let mut user = [[empty; SLOTS]; CPUS];
+        // Raíz cargada en cada núcleo (0 = la del kernel, sin lugar).
+        let mut loaded = [0u64; CPUS];
+        for _ in 0..4 {
+            let root: u64 = kani::any();
+            kani::assume(root >= 1 && root <= 2);
+            let c: usize = kani::any();
+            kani::assume(c < CPUS);
+            match kani::any::<u8>() % 4 {
+                0 => {
+                    // El núcleo `c` pasa a correr la cell de `root` (que no
+                    // corre en el otro).
+                    kani::assume(loaded[1 - c] != root);
+                    let s = a[c].switch(root);
+                    assert!(s.slot < SLOTS);
+                    // Lo mismo que en `switch_is_safe`, sin recorrer un
+                    // arreglo de referencias `&mut` a las dos TLB: con
+                    // índices simbólicos en dos dimensiones, Kani 0.68
+                    // encontraba un contraejemplo que el código no tiene
+                    // (las 65536 secuencias de 4 pasos, corridas una por una,
+                    // cumplen la aserción).
+                    let k = kernel[c][s.slot];
+                    let u = user[c][s.slot];
+                    if !s.flush_kernel {
+                        assert!(k.root == 0 || (k.root == root && k.fresh));
+                    }
+                    if !s.flush_user {
+                        assert!(u.root == 0 || (u.root == root && u.fresh));
+                    }
+                    kernel[c][s.slot] = Tlb { root, fresh: true };
+                    user[c][s.slot] = Tlb { root, fresh: true };
+                    loaded[c] = root;
+                }
+                1 => {
+                    // El núcleo `c` pasa a un hilo del kernel.
+                    loaded[c] = 0;
+                }
+                2 => {
+                    // Desmapeo en `root` desde `c`: o la tiene cargada, o no
+                    // está cargada en ningún lado.
+                    kani::assume(loaded[1 - c] != root);
+                    let here = loaded[c] == root;
+                    for i in 0..CPUS {
+                        for s in 0..SLOTS {
+                            // `invlpg` limpió el identificador cargado del
+                            // kernel en `c`; todo lo demás de `root` queda viejo.
+                            let cleaned = here && i == c && a[c].roots[s] == root;
+                            if kernel[i][s].root == root && !cleaned {
+                                kernel[i][s].fresh = false;
+                            }
+                            if user[i][s].root == root {
+                                user[i][s].fresh = false;
+                            }
+                        }
+                    }
+                    for i in 0..CPUS {
+                        a[i].invalidate(root, !(i == c && here), true);
+                    }
+                }
+                _ => {
+                    // Sus tablas se liberan (la cell terminó: no corre).
+                    kani::assume(loaded[0] != root && loaded[1] != root);
+                    a[0].forget(root);
+                    a[1].forget(root);
+                    for i in 0..CPUS {
+                        for s in 0..SLOTS {
+                            if kernel[i][s].root == root {
+                                kernel[i][s].fresh = false;
+                            }
+                            if user[i][s].root == root {
+                                user[i][s].fresh = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // TEMPORAL (PR del SMP): variante para ubicar el contraejemplo de Kani.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn smp_tmp_c() {
+        const CPUS: usize = 2;
+        let mut a = [Asids::new(), Asids::new()];
+        let empty = Tlb {
+            root: 0,
+            fresh: true,
+        };
+        let mut kernel = [[empty; SLOTS]; CPUS];
+        let mut user = [[empty; SLOTS]; CPUS];
+        // Raíz cargada en cada núcleo (0 = la del kernel, sin lugar).
+        let mut loaded = [0u64; CPUS];
+        for _ in 0..4 {
+            let root: u64 = kani::any();
+            kani::assume(root >= 1 && root <= 2);
+            let c: usize = kani::any();
+            kani::assume(c < CPUS);
+            match kani::any::<u8>() % 4 {
+                0 => {
+                    // El núcleo `c` pasa a correr la cell de `root` (que no
+                    // corre en el otro).
+                    kani::assume(loaded[1 - c] != root);
+                    let s = if c == 0 {
+                        a[0].switch(root)
+                    } else {
+                        a[1].switch(root)
+                    };
+                    assert!(s.slot < SLOTS);
+                    // Lo mismo que en `switch_is_safe`, sin recorrer un
+                    // arreglo de referencias `&mut` a las dos TLB: con
+                    // índices simbólicos en dos dimensiones, Kani 0.68
+                    // encontraba un contraejemplo que el código no tiene
+                    // (las 65536 secuencias de 4 pasos, corridas una por una,
+                    // cumplen la aserción).
+                    let (k, u) = if c == 0 {
+                        (kernel[0][s.slot], user[0][s.slot])
+                    } else {
+                        (kernel[1][s.slot], user[1][s.slot])
+                    };
+                    if !s.flush_kernel {
+                        assert!(k.root == 0 || (k.root == root && k.fresh));
+                    }
+                    if !s.flush_user {
+                        assert!(u.root == 0 || (u.root == root && u.fresh));
+                    }
+                    kernel[c][s.slot] = Tlb { root, fresh: true };
+                    user[c][s.slot] = Tlb { root, fresh: true };
+                    loaded[c] = root;
+                }
+                1 => {
+                    // El núcleo `c` pasa a un hilo del kernel.
+                    loaded[c] = 0;
+                }
+                2 => {
+                    // Desmapeo en `root` desde `c`: o la tiene cargada, o no
+                    // está cargada en ningún lado.
+                    kani::assume(loaded[1 - c] != root);
+                    let here = loaded[c] == root;
+                    for i in 0..CPUS {
+                        for s in 0..SLOTS {
+                            // `invlpg` limpió el identificador cargado del
+                            // kernel en `c`; todo lo demás de `root` queda viejo.
+                            let cleaned = here && i == c && a[c].roots[s] == root;
+                            if kernel[i][s].root == root && !cleaned {
+                                kernel[i][s].fresh = false;
+                            }
+                            if user[i][s].root == root {
+                                user[i][s].fresh = false;
+                            }
+                        }
+                    }
+                    invalidate_all(&mut a, c, here, root);
+                }
+                _ => {
+                    // Sus tablas se liberan (la cell terminó: no corre).
+                    kani::assume(loaded[0] != root && loaded[1] != root);
+                    forget_all(&mut a, root);
+                    for i in 0..CPUS {
+                        for s in 0..SLOTS {
+                            if kernel[i][s].root == root {
+                                kernel[i][s].fresh = false;
+                            }
+                            if user[i][s].root == root {
+                                user[i][s].fresh = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
