@@ -791,6 +791,11 @@ Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
   allocador, con las interrupciones apagadas en su lock: ktest mide el
   tramo más largo con interrupciones apagadas por un `IrqSpinLock` y dónde
   se tomó, y marcaba 140 ms; ahora busca de a palabras (`last_used`).
+  La consola, por su lado, escribe hasta 512 bytes antes de volver al lock
+  grande: de a 16, en KVM se atrasaba tanto que la prueba del almacén con
+  `kill -9` vio el disco 142 versiones por delante del log. Y el contador
+  de bytes del UART que usa ktest para ver que `debug_log` no escribe es
+  por núcleo: el global contaba lo que la consola escribía en el otro.
   Y un núcleo que vuelve
   a un hilo del kernel le cede el lock a otro que lo espera
   (`nsos_smp_yield`): si no, uno que corría hilos del kernel seguidos no lo
