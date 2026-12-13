@@ -159,12 +159,18 @@ fn debug_log(cell: &Cell, ptr: u64, len: u64) -> SysResult<u64> {
     // apagadas. Si el búfer está lleno, la cell espera dormida.
     use core::sync::atomic::Ordering::Relaxed;
     loop {
-        let (t0, b0) = (crate::arch::time::now_ns(), crate::console::uart_bytes());
+        // Sin dormir entre las dos lecturas (`log_or_wait` devuelve `false`
+        // si duerme), la syscall no cambia de núcleo: el contador es el de
+        // este núcleo, y lo que escriba la consola en otro no cuenta.
+        let (t0, b0) = (
+            crate::arch::time::now_ns(),
+            crate::console::uart_bytes_here(),
+        );
         let parts: [&[u8]; 4] = [b"[", cell.name.as_bytes(), b"] ", text.as_bytes()];
         if crate::console::log_or_wait(&parts) {
             let dt = crate::arch::time::now_ns().saturating_sub(t0);
             DEBUG_LOG_MAX_NS.fetch_max(dt, Relaxed);
-            DEBUG_LOG_UART_MAX.fetch_max(crate::console::uart_bytes() - b0, Relaxed);
+            DEBUG_LOG_UART_MAX.fetch_max(crate::console::uart_bytes_here() - b0, Relaxed);
             return Ok(0);
         }
         sleep(cell)?;

@@ -44,18 +44,28 @@ static RING: IrqSpinLock<Console> = IrqSpinLock::new(Console {
     waiters: Vec::new(),
 });
 
-/// Bytes escritos en el UART desde el arranque (para comprobar que
-/// `debug_log` no escribe ninguno).
-static UART_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes escritos en el UART desde el arranque, por núcleo (para comprobar
+/// que `debug_log` no escribe ninguno: el hilo de la consola puede estar
+/// escribiendo en otro núcleo al mismo tiempo).
+static UART_BYTES: [AtomicU64; crate::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 
-/// Bytes escritos en el UART desde el arranque.
-pub fn uart_bytes() -> u64 {
-    UART_BYTES.load(Ordering::Relaxed)
+/// Bytes escritos en el UART desde el arranque por este núcleo. Quien
+/// compara dos lecturas tiene que seguir en el mismo núcleo entre ellas.
+pub fn uart_bytes_here() -> u64 {
+    UART_BYTES[here()].load(Ordering::Relaxed)
 }
 
-/// Escribe en el UART y lo cuenta.
+/// El núcleo actual. Acotado: en ARM64 se escribe antes de anotar el índice
+/// del núcleo de arranque (`init_cpu`), cuando el registro no dice nada.
+fn here() -> usize {
+    crate::arch::cpu_index().min(crate::smp::MAX_CPUS - 1)
+}
+
+/// Escribe en el UART y lo cuenta. Corre con `SERIAL` tomado, es decir,
+/// con las interrupciones apagadas: no cambia de núcleo a la mitad.
 fn uart_write(s: &mut Serial, bytes: &[u8]) {
-    UART_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    UART_BYTES[here()].fetch_add(bytes.len() as u64, Ordering::Relaxed);
     s.write_bytes(bytes);
 }
 
