@@ -902,6 +902,7 @@ pub fn run_cells() -> bool {
     // giran no la dejan vacía. Arrancadas desde acá, las últimas esperaban
     // a que terminaran las primeras, y `puntual` competía con menos.
     crate::smp::reset_stats();
+    crate::sync::reset_irq_off();
     let result = Arc::new(crate::sync::IrqSpinLock::new(None));
     let r = result.clone();
     sched::spawn("arranque", move || {
@@ -934,6 +935,15 @@ pub fn run_cells() -> bool {
             ns / 1000,
             slow
         ));
+        let (off, at) = crate::sync::max_irq_off();
+        if let Some(at) = at {
+            line.push_str(&alloc::format!(
+                " interrupciones apagadas por un IrqSpinLock hasta {} µs, tomado en {}:{};",
+                off / 1000,
+                at.file(),
+                at.line()
+            ));
+        }
         for c in 0..crate::smp::online() {
             let (ticks, wait, max_wait) = crate::smp::cpu_stats(c);
             line.push_str(&alloc::format!(
