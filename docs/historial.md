@@ -784,7 +784,10 @@ Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
   apagadas como exclusión). La excepción es el hilo de la consola: escribe en
   el UART sin el lock (`smp::unlocked`), porque el UART es lento y, con el
   lock tomado, frenaba las syscalls de las cells de los otros núcleos (la
-  prueba de `puntual` en KVM y en ARM64 lo mostró). Modelo antes del código: `Smp.lean`
+  prueba de `puntual` en KVM y en ARM64 lo mostró). Y un núcleo que vuelve
+  a un hilo del kernel le cede el lock a otro que lo espera
+  (`nsos_smp_yield`): si no, uno que corría hilos del kernel seguidos no lo
+  soltaba nunca (la CI midió esperas de 261 ms). Modelo antes del código: `Smp.lean`
   (`stacks_exclusive`: nunca corren dos núcleos sobre la pila de un mismo
   hilo; `ready_free`: un hilo de la cola no es el actual de ningún núcleo).
   Mutaciones: soltar el lock antes de cambiar de pila, o elegir sin el lock.

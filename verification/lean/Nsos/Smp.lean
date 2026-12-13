@@ -21,8 +21,10 @@ salida, y solo él elige hilos. Las reglas:
   el núcleo sigue sobre la pila vieja hasta que la ruta de salida cambia de
   pila (`jump`).
 * El lock se suelta (`release`) solo sobre la pila del hilo actual: al volver
-  a una cell, **después** del cambio de pila, o en el hilo *idle* antes de
-  `hlt`/`wfi`.
+  a una cell, **después** del cambio de pila; al volver a un hilo del kernel
+  si otro núcleo lo espera (y se vuelve a pedir, `lock`); en el hilo *idle*
+  antes de `hlt`/`wfi`; o en un hilo del kernel durante trabajo lento que
+  solo toca datos con lock propio (`smp::unlocked`).
 
 ## Qué se demuestra
 

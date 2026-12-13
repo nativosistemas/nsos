@@ -13,6 +13,10 @@
 //! * al volver a una cell, en la ruta de salida de cada arquitectura,
 //!   **después** de pasar a la pila del hilo elegido ([`nsos_smp_leave`]);
 //! * en el hilo *idle*, justo antes de detener el núcleo ([`idle`]);
+//! * al volver a un hilo del kernel, si otro núcleo lo espera: lo cede y lo
+//!   vuelve a pedir ([`nsos_smp_yield`]). Sin esto, un núcleo que corre
+//!   hilos del kernel uno tras otro no lo soltaba nunca, y el otro quedaba
+//!   esperando con su hilo (en la CI, hasta 261 ms);
 //! * en un hilo del kernel, durante un trabajo lento que solo toca datos con
 //!   lock propio ([`unlocked`]; hoy, el hilo de la consola mientras escribe
 //!   en el UART).
@@ -148,6 +152,20 @@ pub fn unlocked<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     crate::arch::cpu::without_interrupts(enter);
     r
+}
+
+/// Ruta de salida hacia un hilo del kernel: ya sobre la pila del hilo
+/// elegido y con las interrupciones apagadas, si otro núcleo espera el lock
+/// se lo cede (el ticket lock lo atiende primero) y lo vuelve a pedir. Así
+/// la espera de otro núcleo dura a lo sumo lo que corre el kernel entre dos
+/// salidas (un tick), no todo lo que corren los hilos del kernel. La llaman
+/// los stubs de cada arquitectura.
+#[no_mangle]
+extern "C" fn nsos_smp_yield() {
+    if BKL.next.load(Ordering::Relaxed) != BKL.serving.load(Ordering::Relaxed).wrapping_add(1) {
+        release();
+        enter();
+    }
 }
 
 /// Ruta de salida hacia una cell: ya sobre la pila del hilo elegido, suelta

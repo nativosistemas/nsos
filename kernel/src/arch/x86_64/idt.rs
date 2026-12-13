@@ -22,7 +22,8 @@
 //! - Varios núcleos (`crate::smp`): `trap_entry` toma el lock grande antes
 //!   que nada, y la salida hacia anillo 3 lo suelta (`nsos_smp_leave`) recién
 //!   en la pila del hilo elegido; después solo toca esa pila y la página del
-//!   núcleo.
+//!   núcleo. La salida hacia un hilo del kernel lo cede si otro núcleo lo
+//!   espera (`nsos_smp_yield`), también en la pila del hilo elegido.
 //! - El `TrapFrame` devuelto por `trap_entry` debe ser uno guardado por un
 //!   stub (o fabricado por el scheduler con el mismo layout) en una pila que
 //!   siga viva.
@@ -158,12 +159,16 @@ nsos_trap_save:
     mov rdi, rsp
     call {entry}
     mov rsp, rax
-    // Hacia anillo 3 (CS del marco: rsp+144): ya en la pila del hilo
-    // elegido, soltar el lock grande (`crate::smp`). La pila queda alineada
-    // a 16 (invariante de los marcos).
+    // Ya en la pila del hilo elegido (`crate::smp`): hacia anillo 3 (CS
+    // del marco: rsp+144), soltar el lock grande; hacia un hilo del kernel,
+    // cedérselo a otro núcleo si lo espera. La pila queda alineada a 16
+    // (invariante de los marcos).
     test qword ptr [rsp + 144], 3
-    jz 1f
+    jz 2f
     call nsos_smp_leave
+    jmp 1f
+2:
+    call nsos_smp_yield
 1:
     pop r15
     pop r14
