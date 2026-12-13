@@ -105,6 +105,9 @@ impl PerCpu {
     };
 }
 
+/// Nombres de hilos del kernel cuyo tiempo se cuenta (`kernel_times`).
+const KERNEL_NAMES: usize = 32;
+
 struct Scheduler {
     threads: Vec<Thread>,
     ready: VecDeque<ThreadId>,
@@ -175,7 +178,7 @@ pub fn init() {
         timers: Vec::new(),
         handoff: None,
         handoffs: 0,
-        kernel_ns: Vec::new(),
+        kernel_ns: Vec::with_capacity(KERNEL_NAMES),
     });
 }
 
@@ -315,9 +318,12 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
         let cur = s.find(cur_id).expect("hilo actual inexistente");
         if cur.cell.is_none() {
             let name = cur.name;
-            match s.kernel_ns.iter_mut().find(|(n, _)| *n == name) {
-                Some((_, t)) => *t += ran,
-                None => s.kernel_ns.push((name, ran)),
+            if let Some((_, t)) = s.kernel_ns.iter_mut().find(|(n, _)| *n == name) {
+                *t += ran;
+            } else if s.kernel_ns.len() < KERNEL_NAMES {
+                // Sin reservar memoria acá (lo mide la prueba del heap): los
+                // nombres de más no se cuentan.
+                s.kernel_ns.push((name, ran));
             }
         }
     }
