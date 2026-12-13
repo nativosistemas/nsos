@@ -27,6 +27,9 @@ const RING_SIZE: usize = 64 * 1024;
 /// apagadas): unos 1,4 ms a 115200 baudios en hardware real.
 const CHUNK: usize = 16;
 
+/// Bytes que escribe el hilo de la consola sin volver al lock grande de SMP.
+const BATCH: usize = 512;
+
 struct Console {
     ring: ByteRing<RING_SIZE>,
     /// El hilo de la consola está dormido esperando texto.
@@ -97,8 +100,26 @@ fn drain_forever() {
         }
         // El UART es lento (en una VM, cada byte es una salida al
         // hipervisor): sin el lock grande, las cells de los demás núcleos
-        // siguen entrando al kernel mientras tanto. `SERIAL` tiene su lock.
-        crate::smp::unlocked(|| uart_write(&mut SERIAL.lock(), &buf[..n]));
+        // siguen entrando al kernel mientras tanto. `SERIAL` y `RING` tienen
+        // su lock. Sigue sacando pedazos sin volver al lock grande (hasta
+        // `BATCH` bytes): de a uno, con las cells de los otros núcleos
+        // entrando seguido al kernel, la consola se atrasaba (en KVM, una
+        // prueba del almacén vio el log 142 versiones detrás del disco).
+        crate::smp::unlocked(|| {
+            let mut n = n;
+            let mut total = 0;
+            loop {
+                uart_write(&mut SERIAL.lock(), &buf[..n]);
+                total += n;
+                if total >= BATCH {
+                    break;
+                }
+                n = RING.lock().ring.pop_into(&mut buf);
+                if n == 0 {
+                    break;
+                }
+            }
+        });
         for t in waiters {
             sched::wake(t);
         }
