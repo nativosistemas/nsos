@@ -404,6 +404,7 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
         .find(|t| t.id == next_id)
         .expect("hilo listo inexistente");
     next.state = State::Running;
+    crate::smp::set_running(next.name);
     if next.cell.is_some() {
         s.cpus[crate::smp::cpu()].ran_cell = true;
     }

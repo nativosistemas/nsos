@@ -42,6 +42,7 @@
 
 use crate::boot::limine;
 use crate::kprintln;
+use crate::sync::SpinLock;
 use alloc::vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -80,6 +81,50 @@ static MAX_WAIT_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CP
 static MAX_HOLD_NS: AtomicU64 = AtomicU64::new(0);
 /// Cuándo tomó el lock cada núcleo (0: no se mide, como el arranque).
 static HELD_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Dónde se soltó el lock al terminar la tenencia más larga (un [`Site`]) y
+/// el nombre del hilo que corría.
+static MAX_HOLD_SITE: AtomicUsize = AtomicUsize::new(0);
+static MAX_HOLD_NAME: SpinLock<&'static str> = SpinLock::new("?");
+/// Tenencias de más de [`LONG_HOLD_NS`], por lugar donde se soltó.
+static LONG_HOLDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const LONG_HOLD_NS: u64 = 10_000_000;
+/// El nombre del hilo que corre en cada núcleo, para la medición.
+static RUNNING: [SpinLock<&'static str>; MAX_CPUS] = [const { SpinLock::new("?") }; MAX_CPUS];
+
+/// Lugar donde se suelta el lock grande.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Site {
+    /// Al volver a una cell.
+    Cell = 0,
+    /// Al volver a un hilo del kernel, porque otro núcleo esperaba.
+    Yield = 1,
+    /// En el hilo *idle*.
+    Idle = 2,
+    /// En [`unlocked`].
+    Unlocked = 3,
+}
+
+/// Nombres de los lugares, en el orden de [`Site`].
+pub const SITES: [&str; 4] = ["salida a una cell", "cesión", "idle", "unlocked"];
+
+/// El scheduler avisa qué hilo corre ahora en este núcleo.
+pub fn set_running(name: &'static str) {
+    *RUNNING[cpu()].lock() = name;
+}
+
+/// La tenencia más larga: dónde se soltó y qué hilo corría.
+pub fn max_hold_where() -> (&'static str, &'static str) {
+    (
+        SITES[MAX_HOLD_SITE.load(Ordering::Relaxed) % 4],
+        *MAX_HOLD_NAME.lock(),
+    )
+}
+
+/// Tenencias de más de 10 ms, en el orden de [`SITES`].
+pub fn long_holds() -> [u64; 4] {
+    core::array::from_fn(|i| LONG_HOLDS[i].load(Ordering::Relaxed))
+}
 
 /// Un tick del timer en este núcleo (lo cuentan las arquitecturas).
 pub fn count_tick() {
@@ -94,6 +139,9 @@ pub fn reset_stats() {
         MAX_WAIT_NS[c].store(0, Ordering::Relaxed);
     }
     MAX_HOLD_NS.store(0, Ordering::Relaxed);
+    for l in &LONG_HOLDS {
+        l.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Lo medido en el núcleo `c`: `(ticks, espera total, espera más larga)`.
@@ -142,13 +190,21 @@ pub fn enter() {
 }
 
 /// Suelta el lock grande (lo tiene este núcleo).
-fn release() {
+fn release(site: Site) {
     let me = cpu();
     debug_assert_eq!(BKL.owner.load(Ordering::Relaxed), me);
     let since = HELD_SINCE[me].load(Ordering::Relaxed);
     if since != 0 {
         let h = crate::arch::time::now_ns().saturating_sub(since);
-        MAX_HOLD_NS.fetch_max(h, Ordering::Relaxed);
+        if h > LONG_HOLD_NS {
+            LONG_HOLDS[site as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        // Con el lock tomado: nadie más escribe la tenencia más larga.
+        if h > MAX_HOLD_NS.load(Ordering::Relaxed) {
+            MAX_HOLD_NS.store(h, Ordering::Relaxed);
+            MAX_HOLD_SITE.store(site as usize, Ordering::Relaxed);
+            *MAX_HOLD_NAME.lock() = *RUNNING[me].lock();
+        }
     }
     BKL.owner.store(NONE, Ordering::Relaxed);
     BKL.serving.fetch_add(1, Ordering::Release);
@@ -166,7 +222,7 @@ fn release() {
 pub fn unlocked<R>(f: impl FnOnce() -> R) -> R {
     crate::arch::cpu::without_interrupts(|| {
         if BKL.owner.load(Ordering::Relaxed) == cpu() {
-            release();
+            release(Site::Unlocked);
         }
     });
     let r = f();
@@ -183,7 +239,7 @@ pub fn unlocked<R>(f: impl FnOnce() -> R) -> R {
 #[no_mangle]
 extern "C" fn nsos_smp_yield() {
     if BKL.next.load(Ordering::Relaxed) != BKL.serving.load(Ordering::Relaxed).wrapping_add(1) {
-        release();
+        release(Site::Yield);
         enter();
     }
 }
@@ -192,7 +248,7 @@ extern "C" fn nsos_smp_yield() {
 /// el lock. La llaman los stubs de cada arquitectura.
 #[no_mangle]
 extern "C" fn nsos_smp_leave() {
-    release();
+    release(Site::Cell);
 }
 
 /// Detiene el núcleo hasta la próxima interrupción, soltando el lock
@@ -201,7 +257,7 @@ extern "C" fn nsos_smp_leave() {
 /// del kernel que espera algo (los tests): sobre la pila del hilo actual.
 pub fn idle() {
     crate::arch::cpu::disable_interrupts();
-    release();
+    release(Site::Idle);
     // La interrupción que despierta al núcleo toma el lock.
     crate::arch::cpu::wait_for_interrupt();
     core::sync::atomic::compiler_fence(Ordering::SeqCst);

@@ -913,10 +913,18 @@ pub fn run_cells() -> bool {
         return false;
     }
     if crate::smp::online() > 1 {
+        let (site, name) = crate::smp::max_hold_where();
+        let long = crate::smp::long_holds();
         let mut line = alloc::format!(
-            "ktest: lock grande con las cells (tenencia máxima {} µs):",
-            crate::smp::max_hold() / 1000
+            "ktest: lock grande con las cells (tenencia máxima {} µs, soltada en {} con el hilo {}; de más de 10 ms:",
+            crate::smp::max_hold() / 1000,
+            site,
+            name
         );
+        for (i, n) in long.iter().enumerate() {
+            line.push_str(&alloc::format!(" {} {}", crate::smp::SITES[i], n));
+        }
+        line.push_str("):");
         for c in 0..crate::smp::online() {
             let (ticks, wait, max_wait) = crate::smp::cpu_stats(c);
             line.push_str(&alloc::format!(
