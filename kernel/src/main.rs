@@ -254,8 +254,9 @@ extern "C" fn kmain() -> ! {
     if has_flag("test-exit") {
         let ok = ktest::run() & ktest::run_cells();
         kprintln!(
-            "sched: {} cambios de contexto, {} ticks",
+            "sched: {} cambios de contexto, {} handoffs, {} ticks",
             sched::switches(),
+            sched::handoffs(),
             arch::time::ticks()
         );
         arch::qemu_exit(if ok {

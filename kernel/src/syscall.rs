@@ -620,8 +620,9 @@ fn recv_msg(
 /// mitades: `0` no espera nunca, `WAIT_FOREVER` no vence.
 ///
 /// No agrega pasos al modelo de IPC: es un `send` seguido de un `recv` en el
-/// mismo extremo (`Sys.call_inv`). Si el envío falla, no se mandó nada; si
-/// falla la espera de la respuesta (`TimedOut`, `PeerClosed`, cell muerta), el
+/// mismo extremo (`Sys.call_inv`). Entre los dos le pasa la CPU al servidor
+/// que despertó el pedido (*handoff*, ver `sched::handoff_arm`). Si el envío
+/// falla, no se mandó nada; si falla la espera de la respuesta (`TimedOut`, `PeerClosed`, cell muerta), el
 /// pedido **ya** se mandó. La respuesta es el próximo mensaje que llegue a
 /// `h`: quien quiera emparejar pedidos y respuestas lo hace en el protocolo.
 /// No se puede adjuntar el propio `h` (`InvalidArgs`).
@@ -637,8 +638,13 @@ fn channel_call(cell: &Cell, h: CapHandle, uptr: u64, timeout: u64) -> SysResult
         return Err(Error::InvalidArgs);
     }
     let ep = endpoint(cell, h, Rights::SEND | Rights::RECV)?;
-    send_msg(cell, h, &msg, deadline)?;
-    recv_msg(cell, &ep, uptr, deadline).map(|_| 0)
+    // Handoff: el servidor que despierte el pedido corre en cuanto este hilo
+    // se bloquee esperando la respuesta (si tiene derecho a la CPU).
+    sched::handoff_arm();
+    let r = send_msg(cell, h, &msg, deadline)
+        .and_then(|_| recv_msg(cell, &ep, uptr, deadline).map(|_| 0));
+    sched::handoff_disarm();
+    r
 }
 
 /// Objeto que se puede esperar con `wait`.

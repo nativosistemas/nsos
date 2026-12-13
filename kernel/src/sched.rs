@@ -10,6 +10,14 @@
 //! reservas sumando como mucho el período, cada cell recibe la suya, y la
 //! CPU nunca queda ociosa si alguien quiere correr.
 //!
+//! *Handoff*: `channel_call` arma un handoff antes de mandar el pedido
+//! ([`handoff_arm`]); el primer hilo que despierta ese envío (el servidor)
+//! queda como destino, y cuando el cliente se bloquea esperando la respuesta
+//! el scheduler se lo pasa directo, sin esperar su turno en la cola. La
+//! elección la hace `nsos_kcore::sched::pick`, que respeta las reservas
+//! (`pick`, `tick_pick` en `Cpu.lean`): un servidor sin reserva no se
+//! adelanta a una cell que la tiene.
+//!
 //! Un cambio de contexto es simplemente devolver a la ruta de interrupción un
 //! `TrapFrame` distinto del que se guardó (ver `arch::idt`). Cada hilo tiene
 //! su pila de kernel; el hilo de arranque (`kmain`) se convierte en el hilo
@@ -80,6 +88,11 @@ struct Scheduler {
     timers: Vec<(u64, ThreadId)>,
     /// Cuándo empezó a correr el hilo actual (para cobrarle su tiempo).
     since_ns: u64,
+    /// Handoff armado: `(quien lo armó, destino)`. El destino es el primer
+    /// hilo que despierta quien lo armó (ver [`handoff_arm`]).
+    handoff: Option<(ThreadId, Option<ThreadId>)>,
+    /// Veces que corrió el destino de un handoff.
+    handoffs: u64,
 }
 
 impl Scheduler {
@@ -112,6 +125,8 @@ pub fn init() {
         switches: 0,
         timers: Vec::new(),
         since_ns: crate::arch::time::now_ns(),
+        handoff: None,
+        handoffs: 0,
     });
 }
 
@@ -238,18 +253,37 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
         s.ready.push_back(cur_id);
     }
 
+    // El destino de un handoff que armó el hilo que deja la CPU (se usa una
+    // sola vez).
+    let target = match s.handoff {
+        Some((from, to)) if from == cur_id => {
+            s.handoff = None;
+            to
+        }
+        _ => None,
+    };
+    let hint = target.and_then(|t| s.ready.iter().position(|&id| id == t));
     // Primero, quien tiene derecho a la CPU en este período: un hilo del
-    // kernel o uno de una cell que todavía tiene reserva.
-    let reserved = s.ready.iter().position(|&id| {
-        s.threads.iter().find(|t| t.id == id).is_some_and(|t| {
-            t.cell
-                .as_ref()
-                .is_none_or(|c| c.account.cpu_in_reserve(now))
-        })
-    });
-    let next_id = match reserved {
-        Some(i) => s.ready.remove(i).expect("posición válida"),
-        None => s.ready.pop_front().unwrap_or(idle),
+    // kernel o uno de una cell que todavía tiene reserva
+    // (`nsos_kcore::sched::pick`).
+    let eligible = |i: usize| {
+        s.threads
+            .iter()
+            .find(|t| t.id == s.ready[i])
+            .is_some_and(|t| {
+                t.cell
+                    .as_ref()
+                    .is_none_or(|c| c.account.cpu_in_reserve(now))
+            })
+    };
+    let next_id = match nsos_kcore::sched::pick(s.ready.len(), eligible, hint) {
+        Some(i) => {
+            if hint == Some(i) {
+                s.handoffs += 1;
+            }
+            s.ready.remove(i).expect("posición válida")
+        }
+        None => idle,
     };
     if cur_state == State::Dead {
         let pos = s.threads.iter().position(|t| t.id == cur_id).unwrap();
@@ -290,6 +324,12 @@ pub fn wake(id: ThreadId) {
     let mut g = SCHED.lock();
     let Some(s) = g.as_mut() else { return };
     let current = s.current;
+    // El primer hilo que despierta quien armó un handoff es su destino.
+    if let Some((from, to @ None)) = &mut s.handoff {
+        if *from == current && id != current {
+            *to = Some(id);
+        }
+    }
     if let Some(t) = s.find(id) {
         if t.state == State::Blocked {
             if id == current {
@@ -300,6 +340,31 @@ pub fn wake(id: ThreadId) {
             }
         }
     }
+}
+
+/// Arma un handoff para el hilo actual: el primer hilo que despierte (el
+/// servidor que recibe el pedido de `channel_call`) es el destino, y la
+/// próxima vez que el actual deje la CPU corre él si tiene derecho a ella
+/// (`nsos_kcore::sched::pick`). Se usa una sola vez; [`handoff_disarm`] lo
+/// descarta si no hizo falta.
+pub fn handoff_arm() {
+    let mut g = SCHED.lock();
+    let Some(s) = g.as_mut() else { return };
+    s.handoff = Some((s.current, None));
+}
+
+/// Descarta el handoff del hilo actual, si sigue armado.
+pub fn handoff_disarm() {
+    let mut g = SCHED.lock();
+    let Some(s) = g.as_mut() else { return };
+    if s.handoff.is_some_and(|(from, _)| from == s.current) {
+        s.handoff = None;
+    }
+}
+
+/// Veces que corrió el destino de un handoff.
+pub fn handoffs() -> u64 {
+    SCHED.lock().as_ref().map(|s| s.handoffs).unwrap_or(0)
 }
 
 /// Despierta al hilo actual cuando el reloj llegue a `deadline_ns` (si
