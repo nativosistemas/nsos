@@ -513,11 +513,20 @@ fn yield_alternates() -> Result<(), &'static str> {
 
 fn many_threads() -> Result<(), &'static str> {
     let done = Arc::new(AtomicU64::new(0));
-    // Calentar: el primer lote crea estructuras (colas) que se quedan.
-    sched::spawn("warm", || {});
+    // Calentar: el primer lote hace crecer estructuras que se quedan (la
+    // lista de hilos y la cola del scheduler, unos 5 KiB para 50 hilos). Se
+    // crea entero sin interrupciones, así crecen como para 50 hilos a la vez
+    // aunque el lote medido conviva menos. Después, unos ticks para que cada
+    // núcleo libere su último zombie: si no, la medida de partida tenía a
+    // veces una pila de más y a veces no.
+    crate::arch::cpu::without_interrupts(|| {
+        for _ in 0..50 {
+            sched::spawn("warm", || {});
+        }
+    });
     sched::wait_all();
+    wait_ticks(3);
     let (used0, _) = mm::heap::usage();
-    let caps0 = sched::debug_caps();
     for _ in 0..50 {
         let d = done.clone();
         sched::spawn("short", move || {
@@ -530,27 +539,6 @@ fn many_threads() -> Result<(), &'static str> {
     // último zombie (con varios núcleos, el de otro lo libera ese).
     wait_ticks(3);
     let (used1, _) = mm::heap::usage();
-    kprintln!(
-        "\n  [hilos] crece {} bytes; capacidad (hilos, cola) {:?} -> {:?}",
-        used1 as i64 - used0 as i64,
-        caps0,
-        sched::debug_caps()
-    );
-    if used1 > used0 + 4096 {
-        // TEMPORAL: qué quedó.
-        kprintln!(
-            "\n  [hilos] usado {} -> {}; {}",
-            used0,
-            used1,
-            sched::debug_state()
-        );
-        wait_ticks(50);
-        kprintln!(
-            "  [hilos] 50 ticks después: {}; {}",
-            mm::heap::usage().0,
-            sched::debug_state()
-        );
-    }
     // Tolerancia: crecimiento de las colas internas del scheduler.
     check(
         used1 <= used0 + 4096,

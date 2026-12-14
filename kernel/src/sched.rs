@@ -296,15 +296,19 @@ pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
 }
 
 /// Como [`schedule`], desde el timer: el hilo actual pierde la CPU, salvo
-/// que casi no la haya tenido. Si corrió menos de medio tick desde que la
-/// recibió (porque su núcleo esperaba el lock grande de SMP,
-/// `smp::resumed_ns`), vuelve al frente de la cola y no al fondo: si no, el
-/// hilo que elegía un núcleo justo antes de esperar el lock perdía su turno
-/// sin correr, y con cuatro hilos del kernel en dos núcleos uno podía no
-/// correr nunca.
+/// que todavía no haya corrido. Eso pasa cuando su núcleo lo eligió, cedió
+/// el lock grande de SMP a otro núcleo y lo recibió de vuelta con este tick
+/// pendiente (`smp::resumed_ns`): el hilo vuelve al frente de la cola y el
+/// núcleo no cede el lock en esta salida (`smp::keep_once`). Si no, perdía
+/// su turno sin correr, y con cuatro hilos del kernel en dos núcleos uno
+/// podía no correr nunca.
 pub fn tick(frame: *mut TrapFrame) -> *mut TrapFrame {
     timed(frame, true)
 }
+
+/// Medio tick, en ns: un hilo que recibió el lock hace menos que esto
+/// todavía no corrió (el tick estaba pendiente).
+const GRACE_NS: u64 = 1_000_000_000 / crate::TIMER_HZ as u64 / 2;
 
 fn timed(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
     let t0 = crate::arch::time::now_ns();
@@ -373,11 +377,14 @@ fn schedule_inner(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
         }
     }
     let cur_state = s.find(cur_id).expect("hilo actual inexistente").state;
+    // ¿El actual esperaba el lock y todavía no corrió? (ver [`tick`]).
+    let mut waited = false;
     // Bloqueado o muerto: no vuelve a la cola.
     if cur_state == State::Ready && cur_id != idle {
-        let started = s.here().since_ns.max(crate::smp::resumed_ns());
-        if tick && now.saturating_sub(started) < crate::smp::GRACE_NS {
+        let resumed = crate::smp::resumed_ns();
+        if tick && resumed > s.here().since_ns && now.saturating_sub(resumed) < GRACE_NS {
             s.ready.push_front(cur_id);
+            waited = true;
         } else {
             s.ready.push_back(cur_id);
         }
@@ -421,6 +428,8 @@ fn schedule_inner(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
     }
     if next_id != cur_id {
         s.switches += 1;
+    } else if waited {
+        crate::smp::keep_once();
     }
     let here = s.here();
     here.current = next_id;
@@ -613,37 +622,4 @@ pub fn wait_all() {
     while live_threads() > 0 {
         crate::smp::idle();
     }
-}
-
-/// TEMPORAL: estado del scheduler para diagnosticar una prueba.
-pub fn debug_state() -> alloc::string::String {
-    use core::fmt::Write;
-    let g = SCHED.lock();
-    let Some(s) = g.as_ref() else {
-        return alloc::string::String::new();
-    };
-    let mut out = alloc::string::String::new();
-    let _ = write!(out, "cola {:?}", s.ready);
-    for (i, c) in s.cpus.iter().enumerate().filter(|(_, c)| c.online) {
-        let _ = write!(
-            out,
-            " | cpu{} actual {} zombie {:?} resumed {}",
-            i,
-            c.current,
-            c.zombie.as_ref().map(|t| t.id),
-            crate::smp::resumed_ns_of(i)
-        );
-    }
-    for t in &s.threads {
-        let _ = write!(out, " {}:{}:{:?}", t.id, t.name, t.state);
-    }
-    out
-}
-
-/// TEMPORAL: capacidad de la lista de hilos y de la cola.
-pub fn debug_caps() -> (usize, usize) {
-    let g = SCHED.lock();
-    g.as_ref()
-        .map(|s| (s.threads.capacity(), s.ready.capacity()))
-        .unwrap_or((0, 0))
 }

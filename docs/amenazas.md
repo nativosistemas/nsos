@@ -212,8 +212,8 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    los otros núcleos, y una reserva de CPU asegura tiempo de CPU pero no
    acceso al kernel (el hilo de la consola escribe en el UART, y
    `mem_create` pone a cero los marcos, sin el lock para no sumar a esto;
-   y un núcleo que recibe el lock de vuelta después de cederlo lo tiene
-   hasta medio tick antes de cederlo otra vez, para que su hilo corra);
+   y un núcleo que recibe el lock de vuelta con un tick pendiente lo tiene
+   hasta el tick siguiente, para que su hilo corra);
    (b) un hilo despertado espera al próximo tick de un núcleo libre, y
    `kill` sobre una cell que corre en otro núcleo surte efecto en su
    próxima entrada al kernel o su próximo tick (a lo sumo una porción de
