@@ -84,18 +84,27 @@ impl Shell {
     }
 
     /// Escribe un número en decimal.
-    fn out_num(&mut self, mut n: u64) -> bool {
+    fn out_num(&mut self, n: u64) -> bool {
         let mut buf = [0u8; 20];
-        let mut i = buf.len();
-        loop {
-            i -= 1;
-            buf[i] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
+        let i = decimal(n, &mut buf);
         self.out(&buf[i..])
+    }
+
+    /// Escribe las partes en un solo mensaje a la terminal si entran (si
+    /// no, de a una). Así lo que escribe el kernel mientras tanto (que una
+    /// cell terminó) no cae en el medio de la línea: la terminal escribe
+    /// cada mensaje entero.
+    fn out_joined(&mut self, parts: &[&[u8]]) -> bool {
+        let mut buf = [0u8; 224];
+        let mut n = 0;
+        for p in parts {
+            let Some(dst) = buf.get_mut(n..n + p.len()) else {
+                return parts.iter().all(|p| self.out(p));
+            };
+            dst.copy_from_slice(p);
+            n += p.len();
+        }
+        self.out(&buf[..n])
     }
 
     /// Procesa un byte del teclado. `Some(code)` si hay que terminar.
@@ -546,15 +555,16 @@ impl Shell {
                 self.out(
                     "\nPuede haber alguien en el medio: no me conecto.\n\
                      Si el cambio es legítimo (se reinstaló el servidor), \
-                     \"olvidar\" la clave vieja y volver a conectarse:\n  olvidar "
+                     \"olvidar\" la clave vieja y volver a conectarse:\n"
                         .as_bytes(),
                 );
-                self.out(to.host);
-                if to.port != 22 {
-                    self.out(b" ");
-                    self.out_num(to.port as u64);
-                }
-                self.out(b"\n");
+                // El comando, en un solo mensaje: la cell `ssh` termina en
+                // cuanto se le contesta, y el kernel lo avisa en la consola.
+                let mut num = [0u8; 20];
+                let i = decimal(to.port as u64, &mut num);
+                let port: &[u8] = if to.port != 22 { &num[i..] } else { b"" };
+                let sep: &[u8] = if port.is_empty() { b"" } else { b" " };
+                self.out_joined(&[b"  olvidar ", to.host, sep, port, b"\n"]);
                 Some(false)
             }
             Verdict::Unknown => {
@@ -857,6 +867,19 @@ fn main() -> i32 {
             Err(RecvError::Violation { chan, .. }) => sh.term = Some(chan),
             Err(RecvError::WouldBlock(t)) => sh.term = Some(t),
             Err(RecvError::Failed(_)) => return 3,
+        }
+    }
+}
+
+/// Escribe `n` en decimal al final de `buf`; devuelve dónde empieza.
+fn decimal(mut n: u64, buf: &mut [u8; 20]) -> usize {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return i;
         }
     }
 }
