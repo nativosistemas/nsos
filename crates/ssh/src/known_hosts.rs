@@ -469,19 +469,36 @@ mod proofs {
         }
     }
 
-    /// Leer bytes cualesquiera (de hasta una entrada) no entra en pánico; si
-    /// se acepta, volver a escribir la tabla da exactamente esos bytes.
+    /// Con cualquier largo que no sea el de una tabla de 1 entrada (hasta
+    /// ese largo): sin pánicos, y lo único que se acepta es la tabla vacía,
+    /// que vuelve a dar los mismos bytes.
     #[kani::proof]
-    #[kani::unwind(102)]
-    fn decode_any() {
+    #[kani::unwind(12)]
+    fn decode_short() {
         let data: [u8; encoded_len(1)] = kani::any();
         let n: usize = kani::any();
-        kani::assume(n <= data.len());
+        kani::assume(n < data.len());
         if let Some(t) = Table::<1>::decode(&data[..n]) {
+            assert!(n == encoded_len(0) && t.is_empty());
+            let mut out = [0u8; encoded_len(0)];
+            assert!(t.encode(&mut out) == Some(n));
+            assert!(out == data[..encoded_len(0)]);
+        }
+    }
+
+    /// Con cualquier contenido de una entrada: sin pánicos; si se acepta,
+    /// volver a escribir la tabla da exactamente esos bytes (una sola
+    /// codificación). El largo es fijo: con un largo simbólico la prueba
+    /// no terminaba en la CI.
+    #[kani::proof]
+    #[kani::unwind(110)]
+    fn decode_one() {
+        let data: [u8; encoded_len(1)] = kani::any();
+        if let Some(t) = Table::<1>::decode(&data) {
+            assert!(t.len() == 1);
             let mut out = [0u8; encoded_len(1)];
-            let w = t.encode(&mut out).unwrap();
-            assert!(w == n);
-            assert!(out[..w] == data[..n]);
+            assert!(t.encode(&mut out) == Some(data.len()));
+            assert!(out == data);
         }
     }
 }

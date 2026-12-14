@@ -152,8 +152,9 @@ usan `build-image.sh` y `make lint`.
   que la especificación escrita aparte), y las de la tabla:
   `lookup_insert`, `lookup_insert_other`, `lookup_remove`,
   `lookup_remove_other`, `classify_matches` (lo mismo que el modelo, sobre
-  la tabla de verdad) y `decode_any` (leer bytes cualesquiera no entra en
-  pánico y lo que se acepta se vuelve a escribir igual). Ver
+  la tabla de verdad), `decode_short` y `decode_one` (leer bytes
+  cualesquiera no entra en pánico y lo que se acepta se vuelve a escribir
+  igual). Ver
   [verification/kani.md](../verification/kani.md).
 * Pruebas en el host (`cargo test -p nsos-ssh`): contra un servidor de
   sunset en memoria, contraseña buena y mala, clave rechazada, `~.`,
