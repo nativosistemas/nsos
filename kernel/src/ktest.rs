@@ -28,9 +28,9 @@ const TESTS: &[Test] = &[
     ),
     ("excepciones: un breakpoint vuelve", breakpoint),
     ("timer: llegan ticks", timer_ticks),
-    ("scheduler: apropiación entre 4 hilos", preemption),
-    ("scheduler: yield alterna hilos", yield_alternates),
-    ("scheduler: 50 hilos terminan y se liberan", many_threads),
+    ("scheduler: apropiación entre 4 hilos", stress_preemption),
+    ("scheduler: yield alterna hilos", stress_yield),
+    ("scheduler: 50 hilos terminan y se liberan", stress_many),
     (
         "smp: los hilos corren también en otros núcleos",
         smp_threads,
@@ -441,6 +441,55 @@ fn timer_ticks() -> Result<(), &'static str> {
     let t0 = time::ticks();
     wait_ticks(3);
     check(time::ticks() >= t0 + 3, "no avanzan los ticks")
+}
+
+/// TEMPORAL: repeticiones.
+fn stress(n: u64, f: fn() -> Result<(), &'static str>, noisy: bool) -> Result<(), &'static str> {
+    let mut fails = 0;
+    let mut last = Ok(());
+    for _ in 0..n {
+        if noisy {
+            kprintln!("{}", ".".repeat(1500));
+        }
+        if let Err(e) = f() {
+            fails += 1;
+            last = Err(e);
+        }
+    }
+    kprintln!("\n  ({} fallos de {})", fails, n);
+    last
+}
+
+fn stress_preemption() -> Result<(), &'static str> {
+    stress(
+        if cfg!(target_arch = "x86_64") {
+            100
+        } else {
+            20
+        },
+        preemption,
+        true,
+    )
+}
+
+fn stress_yield() -> Result<(), &'static str> {
+    stress(
+        if cfg!(target_arch = "x86_64") {
+            100
+        } else {
+            30
+        },
+        yield_alternates,
+        false,
+    )
+}
+
+fn stress_many() -> Result<(), &'static str> {
+    stress(
+        if cfg!(target_arch = "x86_64") { 20 } else { 8 },
+        many_threads,
+        false,
+    )
 }
 
 fn preemption() -> Result<(), &'static str> {
