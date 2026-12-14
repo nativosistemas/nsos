@@ -529,6 +529,21 @@ fn many_threads() -> Result<(), &'static str> {
     // último zombie (con varios núcleos, el de otro lo libera ese).
     wait_ticks(3);
     let (used1, _) = mm::heap::usage();
+    if used1 > used0 + 4096 {
+        // TEMPORAL: qué quedó.
+        kprintln!(
+            "\n  [hilos] usado {} -> {}; {}",
+            used0,
+            used1,
+            sched::debug_state()
+        );
+        wait_ticks(50);
+        kprintln!(
+            "  [hilos] 50 ticks después: {}; {}",
+            mm::heap::usage().0,
+            sched::debug_state()
+        );
+    }
     // Tolerancia: crecimiento de las colas internas del scheduler.
     check(
         used1 <= used0 + 4096,

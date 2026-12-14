@@ -614,3 +614,28 @@ pub fn wait_all() {
         crate::smp::idle();
     }
 }
+
+/// TEMPORAL: estado del scheduler para diagnosticar una prueba.
+pub fn debug_state() -> alloc::string::String {
+    use core::fmt::Write;
+    let g = SCHED.lock();
+    let Some(s) = g.as_ref() else {
+        return alloc::string::String::new();
+    };
+    let mut out = alloc::string::String::new();
+    let _ = write!(out, "cola {:?}", s.ready);
+    for (i, c) in s.cpus.iter().enumerate().filter(|(_, c)| c.online) {
+        let _ = write!(
+            out,
+            " | cpu{} actual {} zombie {:?} resumed {}",
+            i,
+            c.current,
+            c.zombie.as_ref().map(|t| t.id),
+            crate::smp::resumed_ns_of(i)
+        );
+    }
+    for t in &s.threads {
+        let _ = write!(out, " {}:{}:{:?}", t.id, t.name, t.state);
+    }
+    out
+}

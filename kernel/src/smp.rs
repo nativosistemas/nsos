@@ -335,6 +335,11 @@ pub fn resumed_ns() -> u64 {
     RESUMED_NS[cpu()].load(Ordering::Relaxed)
 }
 
+/// TEMPORAL.
+pub fn resumed_ns_of(c: usize) -> u64 {
+    RESUMED_NS[c].load(Ordering::Relaxed)
+}
+
 /// Ruta de salida hacia una cell: ya sobre la pila del hilo elegido, suelta
 /// el lock. La llaman los stubs de cada arquitectura.
 #[no_mangle]
