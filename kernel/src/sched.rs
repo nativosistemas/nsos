@@ -594,3 +594,26 @@ pub fn wait_all() {
         crate::smp::idle();
     }
 }
+
+/// TEMPORAL (medición de la prueba de apropiación): estado del scheduler.
+pub fn debug_dump() {
+    let g = SCHED.lock();
+    let Some(s) = g.as_ref() else { return };
+    let mut line = alloc::string::String::new();
+    use core::fmt::Write;
+    let _ = write!(
+        line,
+        "sched: núcleo {} cola {:?}",
+        crate::smp::cpu(),
+        s.ready
+    );
+    for (i, c) in s.cpus.iter().enumerate().filter(|(_, c)| c.online) {
+        let _ = write!(line, " | cpu{} actual {} idle {}", i, c.current, c.idle);
+    }
+    let _ = write!(line, " | handoff {:?} timers {:?} |", s.handoff, s.timers);
+    for t in &s.threads {
+        let _ = write!(line, " {}:{}:{:?}", t.id, t.name, t.state);
+    }
+    drop(g);
+    crate::kprintln!("{}", line);
+}

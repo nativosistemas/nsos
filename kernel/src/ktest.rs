@@ -494,6 +494,14 @@ fn preemption_once(rep: u64) -> (Result<(), &'static str>, u64) {
                 if l.swap(i, Ordering::Relaxed) != i {
                     a.fetch_add(1, Ordering::Relaxed);
                 }
+                // TEMPORAL: si a los 100 ticks falta alguno, mostrar el
+                // scheduler (una vez, el primero que lo note).
+                if time::ticks() > t0 + 100
+                    && !ran_all(&c)
+                    && f[0].fetch_or(1 << 62, Ordering::Relaxed) & (1 << 62) == 0
+                {
+                    crate::sched::debug_dump();
+                }
                 core::hint::spin_loop();
             }
         });
@@ -512,7 +520,7 @@ fn preemption_once(rep: u64) -> (Result<(), &'static str>, u64) {
     });
     if r.is_err() || took > 30 {
         let c1: [(u64, u64, u64); 2] = [crate::smp::cpu_stats(0), crate::smp::cpu_stats(1)];
-        let f = |i: usize| first[i].load(Ordering::Relaxed);
+        let f = |i: usize| first[i].load(Ordering::Relaxed) & !(1 << 62);
         kprintln!(
             "\n  [rep {}] {:?}: {} ticks, {} ms, {} cambios, alternancias {}, vueltas {:?}, primera (tick+1/núcleo) {}/{} {}/{} {}/{}, ticks por núcleo {} {}, espera máx {} {} us",
             rep,
