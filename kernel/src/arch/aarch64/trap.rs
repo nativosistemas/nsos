@@ -329,7 +329,7 @@ fn irq(raw: *mut TrapFrame) -> *mut TrapFrame {
             time::on_tick();
             gic::eoi(id);
             crate::smp::note_irq(time::now_ns().saturating_sub(t0));
-            sched::schedule(raw)
+            sched::tick(raw)
         }
         id if gic::valid_spi(id) => {
             crate::irq::on_irq(id);
