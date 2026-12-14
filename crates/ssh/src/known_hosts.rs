@@ -139,7 +139,11 @@ impl<const N: usize> Table<N> {
     }
 
     fn find(&self, host: &[u8], port: u16) -> Option<usize> {
-        self.entries().iter().position(|e| e.is(host, port))
+        // Con el índice acotado por `N` (y no iterando `entries()`): así
+        // Kani sabe cuántas vueltas da el bucle.
+        (0..N)
+            .take_while(|&i| i < self.len)
+            .find(|&i| self.entries[i].is(host, port))
     }
 
     /// La clave aceptada para `host` y `port`, si hay.
@@ -199,12 +203,8 @@ impl<const N: usize> Table<N> {
         let out = out.get_mut(..n)?;
         out[..MAGIC.len()].copy_from_slice(MAGIC);
         out[MAGIC.len()] = self.len as u8;
-        for (r, e) in out[HEADER..]
-            .as_chunks_mut::<RECORD>()
-            .0
-            .iter_mut()
-            .zip(self.entries())
-        {
+        for i in (0..N).take_while(|&i| i < self.len) {
+            let (r, e) = (&mut out[HEADER + i * RECORD..][..RECORD], &self.entries[i]);
             r[0] = e.host_len;
             r[1..1 + HOST_MAX].copy_from_slice(&e.host);
             r[1 + HOST_MAX..3 + HOST_MAX].copy_from_slice(&e.port.to_le_bytes());
@@ -491,14 +491,17 @@ mod proofs {
     /// codificación). El largo es fijo: con un largo simbólico la prueba
     /// no terminaba en la CI.
     #[kani::proof]
-    #[kani::unwind(110)]
+    #[kani::unwind(66)]
     fn decode_one() {
         let data: [u8; encoded_len(1)] = kani::any();
         if let Some(t) = Table::<1>::decode(&data) {
             assert!(t.len() == 1);
             let mut out = [0u8; encoded_len(1)];
             assert!(t.encode(&mut out) == Some(data.len()));
-            assert!(out == data);
+            // En dos mitades, para que ninguna comparación pase de 66 vueltas.
+            let half = data.len() / 2;
+            assert!(out[..half] == data[..half]);
+            assert!(out[half..] == data[half..]);
         }
     }
 }
