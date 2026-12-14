@@ -517,6 +517,7 @@ fn many_threads() -> Result<(), &'static str> {
     sched::spawn("warm", || {});
     sched::wait_all();
     let (used0, _) = mm::heap::usage();
+    let caps0 = sched::debug_caps();
     for _ in 0..50 {
         let d = done.clone();
         sched::spawn("short", move || {
@@ -529,6 +530,12 @@ fn many_threads() -> Result<(), &'static str> {
     // último zombie (con varios núcleos, el de otro lo libera ese).
     wait_ticks(3);
     let (used1, _) = mm::heap::usage();
+    kprintln!(
+        "\n  [hilos] crece {} bytes; capacidad (hilos, cola) {:?} -> {:?}",
+        used1 as i64 - used0 as i64,
+        caps0,
+        sched::debug_caps()
+    );
     if used1 > used0 + 4096 {
         // TEMPORAL: qué quedó.
         kprintln!(

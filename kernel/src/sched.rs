@@ -639,3 +639,11 @@ pub fn debug_state() -> alloc::string::String {
     }
     out
 }
+
+/// TEMPORAL: capacidad de la lista de hilos y de la cola.
+pub fn debug_caps() -> (usize, usize) {
+    let g = SCHED.lock();
+    g.as_ref()
+        .map(|s| (s.threads.capacity(), s.ready.capacity()))
+        .unwrap_or((0, 0))
+}
