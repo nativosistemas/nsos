@@ -866,3 +866,32 @@ Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
   clave, aceptarla, verla en `claves` después de reiniciar, cambiar la clave
   del servidor (aviso, sin preguntar ni autenticar), `olvidar` y aceptar la
   nueva. Ver [ssh.md](ssh.md).
+
+## Apropiación con dos núcleos (hecho)
+
+* La prueba `scheduler: apropiación` falló una vez en la CI (un hilo no
+  corrió en 5 s). Repetida con la consola escribiendo, fallaba casi
+  siempre: con cuatro hilos del kernel en dos núcleos (los tres de la
+  prueba y la consola), uno no corría nunca. El núcleo que esperaba el lock
+  grande en la salida ya había elegido su hilo; al recibir el lock tenía un
+  tick pendiente, y el hilo volvía al fondo de la cola sin correr, o el
+  núcleo volvía a ceder el lock enseguida. Con el orden fijo de la cola, le
+  tocaba siempre al mismo.
+* Corrección: si el timer llega apenas después de que el núcleo recibió el
+  lock de vuelta en `nsos_smp_yield` (el tick estaba pendiente), el hilo
+  vuelve al frente de la cola (`sched::tick`) y esa salida no cede el lock
+  (`smp::keep_once`): el hilo corre hasta el tick siguiente. `yield` y las
+  demás salidas ceden como antes (una primera versión que no cedía durante
+  medio tick rompía la alternancia de `yield` entre dos hilos).
+* La prueba usa cuatro hilos (así se ve aunque la consola no escriba) y los
+  crea con las interrupciones apagadas: corre en el hilo *idle* del núcleo
+  0, y si el timer la sacaba a mitad de camino, el último hilo no llegaba a
+  existir antes del plazo.
+* `scheduler: 50 hilos terminan y se liberan` medía el heap de partida a
+  veces con la pila de un hilo de calentamiento todavía sin liberar, y a
+  veces sin ella; y el calentamiento (un hilo) no hacía crecer la lista de
+  hilos ni la cola. Ahora calienta con 50 hilos y espera unos ticks antes de
+  medir.
+* Prueba negativa: sin la corrección, la prueba nueva falla en todas las
+  repeticiones en x86_64, con TCG y con KVM (un hilo no corre nunca).
+

@@ -292,13 +292,32 @@ pub fn exit() -> ! {
 /// Elige el próximo hilo. Se llama desde la ruta de interrupción con
 /// interrupciones deshabilitadas.
 pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
+    timed(frame, false)
+}
+
+/// Como [`schedule`], desde el timer: el hilo actual pierde la CPU, salvo
+/// que todavía no haya corrido. Eso pasa cuando su núcleo lo eligió, cedió
+/// el lock grande de SMP a otro núcleo y lo recibió de vuelta con este tick
+/// pendiente (`smp::resumed_ns`): el hilo vuelve al frente de la cola y el
+/// núcleo no cede el lock en esta salida (`smp::keep_once`). Si no, perdía
+/// su turno sin correr, y con cuatro hilos del kernel en dos núcleos uno
+/// podía no correr nunca.
+pub fn tick(frame: *mut TrapFrame) -> *mut TrapFrame {
+    timed(frame, true)
+}
+
+/// Medio tick, en ns: un hilo que recibió el lock hace menos que esto
+/// todavía no corrió (el tick estaba pendiente).
+const GRACE_NS: u64 = 1_000_000_000 / crate::TIMER_HZ as u64 / 2;
+
+fn timed(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
     let t0 = crate::arch::time::now_ns();
-    let next = schedule_inner(frame);
+    let next = schedule_inner(frame, tick);
     crate::smp::note_sched(crate::arch::time::now_ns().saturating_sub(t0));
     next
 }
 
-fn schedule_inner(frame: *mut TrapFrame) -> *mut TrapFrame {
+fn schedule_inner(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
     let mut g = SCHED.lock();
     let Some(s) = g.as_mut() else { return frame };
 
@@ -358,9 +377,17 @@ fn schedule_inner(frame: *mut TrapFrame) -> *mut TrapFrame {
         }
     }
     let cur_state = s.find(cur_id).expect("hilo actual inexistente").state;
+    // ¿El actual esperaba el lock y todavía no corrió? (ver [`tick`]).
+    let mut waited = false;
     // Bloqueado o muerto: no vuelve a la cola.
     if cur_state == State::Ready && cur_id != idle {
-        s.ready.push_back(cur_id);
+        let resumed = crate::smp::resumed_ns();
+        if tick && resumed > s.here().since_ns && now.saturating_sub(resumed) < GRACE_NS {
+            s.ready.push_front(cur_id);
+            waited = true;
+        } else {
+            s.ready.push_back(cur_id);
+        }
     }
 
     // El destino de un handoff que armó el hilo que deja la CPU (se usa una
@@ -401,6 +428,8 @@ fn schedule_inner(frame: *mut TrapFrame) -> *mut TrapFrame {
     }
     if next_id != cur_id {
         s.switches += 1;
+    } else if waited {
+        crate::smp::keep_once();
     }
     let here = s.here();
     here.current = next_id;

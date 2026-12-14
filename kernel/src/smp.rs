@@ -16,7 +16,9 @@
 //! * al volver a un hilo del kernel, si otro núcleo lo espera: lo cede y lo
 //!   vuelve a pedir ([`nsos_smp_yield`]). Sin esto, un núcleo que corre
 //!   hilos del kernel uno tras otro no lo soltaba nunca, y el otro quedaba
-//!   esperando con su hilo (en la CI, hasta 261 ms);
+//!   esperando con su hilo (en la CI, hasta 261 ms). Si el núcleo que lo
+//!   recibe así tiene un tick pendiente, no lo cede otra vez antes de que su
+//!   hilo corra ([`keep_once`]);
 //! * en un hilo (del kernel o en una syscall), durante un trabajo lento que
 //!   solo toca datos con lock propio ([`unlocked`]; hoy, el hilo de la
 //!   consola mientras escribe en el UART, y `mem_create` mientras busca y
@@ -45,7 +47,7 @@ use crate::boot::limine;
 use crate::kprintln;
 use crate::sync::SpinLock;
 use alloc::vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Núcleos que maneja el kernel como máximo (los demás quedan detenidos).
 pub const MAX_CPUS: usize = 8;
@@ -295,19 +297,54 @@ pub fn unlocked<R>(f: impl FnOnce() -> R) -> R {
 /// la espera de otro núcleo dura a lo sumo lo que corre el kernel entre dos
 /// salidas (un tick), no todo lo que corren los hilos del kernel. La llaman
 /// los stubs de cada arquitectura.
+///
+/// La excepción es [`keep_once`]: el hilo elegido había esperado el lock
+/// aquí mismo y todavía no corrió.
 #[no_mangle]
 extern "C" fn nsos_smp_yield() {
-    if BKL.next.load(Ordering::Relaxed) != BKL.serving.load(Ordering::Relaxed).wrapping_add(1) {
-        release(Site::Yield);
-        enter();
+    let me = cpu();
+    let keep = KEEP[me].swap(false, Ordering::Relaxed);
+    if keep
+        || BKL.next.load(Ordering::Relaxed) == BKL.serving.load(Ordering::Relaxed).wrapping_add(1)
+    {
+        return;
     }
+    release(Site::Yield);
+    enter();
+    RESUMED_NS[me].store(crate::arch::time::now_ns(), Ordering::Relaxed);
 }
 
 /// Ruta de salida hacia una cell: ya sobre la pila del hilo elegido, suelta
 /// el lock. La llaman los stubs de cada arquitectura.
 #[no_mangle]
 extern "C" fn nsos_smp_leave() {
+    KEEP[cpu()].store(false, Ordering::Relaxed);
     release(Site::Cell);
+}
+
+/// Cuándo recibió cada núcleo el lock de vuelta en [`nsos_smp_yield`],
+/// después de cederlo (0: nunca).
+static RESUMED_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// La próxima salida de cada núcleo no cede el lock ([`keep_once`]).
+static KEEP: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// Cuándo recibió este núcleo el lock de vuelta después de cederlo, al
+/// volver a un hilo del kernel (0: nunca). El hilo que había elegido antes
+/// de cederlo estuvo esperando hasta ahí, no corriendo.
+pub fn resumed_ns() -> u64 {
+    RESUMED_NS[cpu()].load(Ordering::Relaxed)
+}
+
+/// La próxima salida de este núcleo a un hilo del kernel no cede el lock
+/// aunque otro núcleo lo espere. La pide el scheduler cuando el timer llega
+/// apenas después de [`resumed_ns`] (el tick quedó pendiente mientras el
+/// núcleo esperaba) y vuelve a elegir al mismo hilo: si cediera otra vez, el
+/// hilo volvería a esperar sin correr, y con cuatro hilos del kernel en dos
+/// núcleos le tocaba siempre al mismo (la prueba de apropiación vio un hilo
+/// sin correr en 5 s). Así corre hasta el próximo tick.
+pub fn keep_once() {
+    KEEP[cpu()].store(true, Ordering::Relaxed);
 }
 
 /// Detiene el núcleo hasta la próxima interrupción, soltando el lock
