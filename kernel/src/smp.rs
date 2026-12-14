@@ -16,7 +16,9 @@
 //! * al volver a un hilo del kernel, si otro núcleo lo espera: lo cede y lo
 //!   vuelve a pedir ([`nsos_smp_yield`]). Sin esto, un núcleo que corre
 //!   hilos del kernel uno tras otro no lo soltaba nunca, y el otro quedaba
-//!   esperando con su hilo (en la CI, hasta 261 ms);
+//!   esperando con su hilo (en la CI, hasta 261 ms). Un núcleo que acaba de
+//!   recibirlo así no lo cede otra vez hasta que su hilo corrió medio tick
+//!   ([`GRACE_NS`]);
 //! * en un hilo (del kernel o en una syscall), durante un trabajo lento que
 //!   solo toca datos con lock propio ([`unlocked`]; hoy, el hilo de la
 //!   consola mientras escribe en el UART, y `mem_create` mientras busca y
@@ -295,12 +297,42 @@ pub fn unlocked<R>(f: impl FnOnce() -> R) -> R {
 /// la espera de otro núcleo dura a lo sumo lo que corre el kernel entre dos
 /// salidas (un tick), no todo lo que corren los hilos del kernel. La llaman
 /// los stubs de cada arquitectura.
+///
+/// Un núcleo que acaba de recibir el lock de vuelta después de cederlo no lo
+/// cede otra vez hasta que su hilo corrió medio tick ([`resumed_ns`]): si
+/// no, con dos núcleos pasándose el lock en cada salida, el hilo que eligió
+/// el que esperaba no corría nunca (lo elegía, esperaba un tick, y al
+/// recibir el lock lo volvía a ceder; la prueba de apropiación vio un hilo
+/// sin correr en 5 s).
 #[no_mangle]
 extern "C" fn nsos_smp_yield() {
-    if BKL.next.load(Ordering::Relaxed) != BKL.serving.load(Ordering::Relaxed).wrapping_add(1) {
-        release(Site::Yield);
-        enter();
+    if BKL.next.load(Ordering::Relaxed) == BKL.serving.load(Ordering::Relaxed).wrapping_add(1) {
+        return;
     }
+    let me = cpu();
+    let now = crate::arch::time::now_ns();
+    if now.saturating_sub(RESUMED_NS[me].load(Ordering::Relaxed)) < GRACE_NS {
+        return;
+    }
+    release(Site::Yield);
+    enter();
+    RESUMED_NS[me].store(crate::arch::time::now_ns(), Ordering::Relaxed);
+}
+
+/// Medio tick del timer, en ns: lo que corre como mínimo un hilo que recibió
+/// la CPU después de esperar el lock ([`nsos_smp_yield`],
+/// `sched::preempt`).
+pub const GRACE_NS: u64 = 1_000_000_000 / crate::TIMER_HZ as u64 / 2;
+
+/// Cuándo recibió cada núcleo el lock de vuelta en [`nsos_smp_yield`],
+/// después de cederlo (0: nunca).
+static RESUMED_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Cuándo recibió este núcleo el lock de vuelta después de cederlo, al
+/// volver a un hilo del kernel (0: nunca). Hasta ahí, el hilo que eligió
+/// estaba esperando, no corriendo.
+pub fn resumed_ns() -> u64 {
+    RESUMED_NS[cpu()].load(Ordering::Relaxed)
 }
 
 /// Ruta de salida hacia una cell: ya sobre la pila del hilo elegido, suelta

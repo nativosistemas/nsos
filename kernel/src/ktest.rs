@@ -28,7 +28,7 @@ const TESTS: &[Test] = &[
     ),
     ("excepciones: un breakpoint vuelve", breakpoint),
     ("timer: llegan ticks", timer_ticks),
-    ("scheduler: apropiación entre 4 hilos", preemption_reps),
+    ("scheduler: apropiación entre 4 hilos", preemption),
     ("scheduler: yield alterna hilos", yield_alternates),
     ("scheduler: 50 hilos terminan y se liberan", many_threads),
     (
@@ -441,18 +441,6 @@ fn timer_ticks() -> Result<(), &'static str> {
     let t0 = time::ticks();
     wait_ticks(3);
     check(time::ticks() >= t0 + 3, "no avanzan los ticks")
-}
-
-/// TEMPORAL: prueba negativa, 30 veces.
-fn preemption_reps() -> Result<(), &'static str> {
-    let mut fails = 0;
-    for _ in 0..30 {
-        if preemption().is_err() {
-            fails += 1;
-        }
-    }
-    kprintln!("\n  ({} fallos de 30)", fails);
-    check(fails == 0, "algún hilo no corrió")
 }
 
 fn preemption() -> Result<(), &'static str> {

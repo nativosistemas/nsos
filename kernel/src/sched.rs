@@ -292,13 +292,28 @@ pub fn exit() -> ! {
 /// Elige el próximo hilo. Se llama desde la ruta de interrupción con
 /// interrupciones deshabilitadas.
 pub fn schedule(frame: *mut TrapFrame) -> *mut TrapFrame {
+    timed(frame, false)
+}
+
+/// Como [`schedule`], desde el timer: el hilo actual pierde la CPU, salvo
+/// que casi no la haya tenido. Si corrió menos de medio tick desde que la
+/// recibió (porque su núcleo esperaba el lock grande de SMP,
+/// `smp::resumed_ns`), vuelve al frente de la cola y no al fondo: si no, el
+/// hilo que elegía un núcleo justo antes de esperar el lock perdía su turno
+/// sin correr, y con cuatro hilos del kernel en dos núcleos uno podía no
+/// correr nunca.
+pub fn tick(frame: *mut TrapFrame) -> *mut TrapFrame {
+    timed(frame, true)
+}
+
+fn timed(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
     let t0 = crate::arch::time::now_ns();
-    let next = schedule_inner(frame);
+    let next = schedule_inner(frame, tick);
     crate::smp::note_sched(crate::arch::time::now_ns().saturating_sub(t0));
     next
 }
 
-fn schedule_inner(frame: *mut TrapFrame) -> *mut TrapFrame {
+fn schedule_inner(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
     let mut g = SCHED.lock();
     let Some(s) = g.as_mut() else { return frame };
 
@@ -360,7 +375,12 @@ fn schedule_inner(frame: *mut TrapFrame) -> *mut TrapFrame {
     let cur_state = s.find(cur_id).expect("hilo actual inexistente").state;
     // Bloqueado o muerto: no vuelve a la cola.
     if cur_state == State::Ready && cur_id != idle {
-        s.ready.push_back(cur_id);
+        let started = s.here().since_ns.max(crate::smp::resumed_ns());
+        if tick && now.saturating_sub(started) < crate::smp::GRACE_NS {
+            s.ready.push_front(cur_id);
+        } else {
+            s.ready.push_back(cur_id);
+        }
     }
 
     // El destino de un handoff que armó el hilo que deja la CPU (se usa una
