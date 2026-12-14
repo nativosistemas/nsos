@@ -30,6 +30,7 @@ conecta con el modelo mediante **tests derivados del modelo** (ver abajo).
 | `Nsos/Clock.lean` | El reloj fino es un derecho: sin la capacidad `Clock`, `clock_monotonic` da múltiplos de 1 ms, monótonos y sin perder granos enteros; el valor fino solo sale con un `Clock` con `READ`. |
 | `Nsos/Iommu.lean` | IOMMU: un dispositivo solo hace DMA a los objetos que el kernel creó para él, también con la IOTLB y al soltar objetos (modelo antes del código; lo implementan VT-d en x86_64 y SMMUv3 en ARM64). |
 | `Nsos/IntRemap.lean` | Remapeo de interrupciones: solo el IOAPIC dispara interrupciones, con los vectores de sus líneas (modelo antes del código). |
+| `Nsos/KnownHosts.lean` | Las claves conocidas de los servidores SSH (`known_hosts`): sin preguntar solo pasa la misma clave, y una entrada cambia solo porque alguien dijo que sí o la olvidó (modelo antes del código). |
 | `Nsos/Examples.lean` | Escenarios evaluados al compilar (ciclos de canales, dos cells esperando, handles viejos). |
 | `TraceGen.lean` | Genera `crates/kcore/tests/data/cspace_model.trace` y `crates/contract/tests/data/contract_model.trace`. |
 
@@ -221,6 +222,28 @@ cambiados. `check` es el control que corre la macro al compilar.
   principio conserva su contrato.
 * Mutaciones: que `cap_dup` reetiquete el canal y que `create` le cambie el
   contrato a todos.
+
+### Claves conocidas de SSH (`Nsos/KnownHosts.lean`)
+
+La tabla de la consola guarda una clave por máquina y puerto; la cell `ssh`
+pregunta con `Check` (contrato `hostkey`) y la consola decide con `check`.
+
+* `known_only_same_key`: si una máquina ya tiene clave, solo pasa esa misma
+  (sin preguntar); otra se rechaza.
+* `accept_sound`: se acepta una clave solo si es la guardada o si era
+  desconocida y la persona dijo que sí; `accept_then_known`: después queda
+  guardada.
+* `classify_unknown`, `check_snd`, `check_other`: preguntar solo con una
+  máquina desconocida, y un `Check` cambia a lo sumo la entrada de su
+  máquina.
+* `entry_origin`, `no_silent_change`: en cualquier secuencia de `Check` y
+  `olvidar`, cada entrada viene de un sí de la persona, y la clave de una
+  máquina no cambia sin un `olvidar` en el medio.
+* `hostkey_check` (en `Contract.lean`): cota 1.
+* Mutaciones: preguntar también cuando la clave cambió
+  (`askOnChange_breaks`), guardar una clave rechazada
+  (`storeOnReject_breaks`) y mandar otro `Check` sin esperar respuesta
+  (`hostkeyNoWait_breaks`).
 
 ### IPC completo (`Nsos/Ipc.lean`)
 

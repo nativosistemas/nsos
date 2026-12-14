@@ -13,3 +13,5 @@ bench = false
 
 [dependencies]
 nsos-rt = { path = "../rt" }
+nsos-ssh = { path = "../../crates/ssh", default-features = false }
+nsos-store = { path = "../../crates/store" }

@@ -237,6 +237,7 @@ como violación. Ningún cliente del sistema lo mandaba.
 | `eth` (flujo) | `red` ↔ `virtnet` | `Open: Tx → Open` (cliente), `Rx → Open`, `Mac → Open` (servidor) | sin cota; tramas en pedazos, el driver manda sin esperar |
 | `tcp` | un cliente ↔ `red` | `Ready: Connect → Connecting, Resolve → Resolving, Info → Asking`; `Connecting: Connected → Ready, Refused → Ready`; `Resolving: Resolved → Ready, Unresolved → Ready`; `Asking: Config → Ready` | 1 |
 | `tcp_data` (flujo) | un cliente ↔ `red` (una conexión) | `Open: Send → Open` (cliente), `Recv → Open` (servidor) | sin cota; `red` manda sin esperar y sin perder (TCP frena al otro lado) |
+| `hostkey` | `ssh` ↔ `consola` | `Ready: Check → Checking`; `Checking: Accept → Ready, Reject → Ready` | 1; la consola decide si confía en la clave del servidor ([ssh.md](ssh.md)) |
 | `terminal` (flujo) | `consola` ↔ el kernel | `Open: Out → Open` (cliente), `Keys → Open` (servidor) | sin cota; el kernel manda sin esperar y descarta |
 
 **Flujos.** La red no es pedido y respuesta: `enlace` manda paquetes cuando

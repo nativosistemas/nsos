@@ -748,4 +748,18 @@ def tcpData : Contract := ⟨0, [⟨0, .ab, 1, 0⟩, ⟨0, .ba, 2, 0⟩]⟩
 
 theorem tcpData_is_stream : streamB tcpData = true ∧ check tcpData = none := by decide
 
+/-- `hostkey` (la cell `ssh` ↔ la consola): la clave del servidor SSH.
+Estados: `Ready` 0, `Checking` 1. `Check` 1 (el SHA-256 de la clave y su
+algoritmo) lleva a `Checking`; la consola contesta `Accept` 2 o `Reject` 3
+y se vuelve a `Ready`. Qué contesta la consola es `KnownHosts.check`. -/
+def hostkey : Contract := ⟨0, [⟨0, .ab, 1, 1⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩]⟩
+
+theorem hostkey_check : check hostkey = some 1 := by decide
+
+/-- Mutación: si `Check` no esperara la respuesta, una cell `ssh` hostil
+podría mandar pedidos sin cota y llenar la cola de la consola. -/
+def hostkeyNoWait : Contract := ⟨0, [⟨0, .ab, 1, 0⟩]⟩
+
+theorem hostkeyNoWait_breaks : check hostkeyNoWait = none := by decide
+
 end Nsos.Contract

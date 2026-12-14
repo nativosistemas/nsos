@@ -318,6 +318,16 @@ pub fn boot_console() -> Result<(), &'static str> {
         caps.push(cap(net));
         if module("ssh").is_some() {
             caps.push(image("ssh")?);
+            // Con disco, la raíz del dueño 1 en el almacén (slot 4): ahí
+            // guarda la consola las claves conocidas de los servidores SSH
+            // (`known_hosts`, ver docs/ssh.md). Sin disco, o si el almacén
+            // no arranca, la consola las tiene solo en memoria.
+            let (theirs, mine) = cell::channel_create(nsos_contract::protocols::store_root::ID);
+            match boot_store([b'S', 0, 1], alloc::vec![theirs]) {
+                Ok(true) => caps.push(cap(mine)),
+                Ok(false) => {}
+                Err(e) => kprintln!("almacén: {}; la consola sigue sin él", e),
+            }
         }
     }
     cell::spawn("consola", img, caps).map_err(|e| {
@@ -330,6 +340,61 @@ pub fn boot_console() -> Result<(), &'static str> {
 
 /// Placa de red virtio.
 pub const VIRTIO_NET: (u16, u16) = (0x1AF4, 0x1000);
+/// virtio-blk (PCI legacy, `1af4:1001`): el disco del almacén.
+pub const VIRTIO_BLK: (u16, u16) = (0x1AF4, 0x1001);
+
+/// Almacenamiento (docs/almacenamiento.md): si hay un disco virtio-blk,
+/// arranca su driver (`virtblk`) y el almacén (`almacen`), con la
+/// configuración `config` (`[modo, n, formatear]`) y las raíces `roots`
+/// (los extremos del almacén; el primero es el dueño 1, el segundo el
+/// 2). El búfer de datos es un solo objeto `Memory` con dos capacidades:
+/// la del driver (con `CONTROL`, para DMA) y la del almacén (sin
+/// `CONTROL`). Sin disco, `Ok(false)`.
+pub fn boot_store(
+    config: [u8; 3],
+    roots: alloc::vec::Vec<alloc::sync::Arc<cell::Endpoint>>,
+) -> Result<bool, &'static str> {
+    use nsos_kcore::cspace::Cap;
+    let Some(dev) = pci::find(VIRTIO_BLK.0, VIRTIO_BLK.1) else {
+        return Ok(false);
+    };
+    let (base, len) = dev.io_bar(0).ok_or("virtio-blk sin BAR0 de E/S")?;
+    dev.enable_io_and_dma();
+    kprintln!("pci: virtio-blk en puertos {:#x}+{:#x}", base, len);
+    let chan = |e| Cap {
+        object: cell::KObject::Channel(e),
+        rights: cell::ENDPOINT_RIGHTS,
+    };
+    let ports = Cap {
+        object: cell::KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange { base, len })),
+        rights: cell::PORT_RIGHTS,
+    };
+    let ring = dev.dma_obj(5).ok_or("sin memoria contigua para DMA")?;
+    let buf = dev.dma_obj(1).ok_or("sin memoria contigua para DMA")?;
+    let mem = |m: &alloc::sync::Arc<cell::MemObj>, rights| Cap {
+        object: cell::KObject::Memory(m.clone()),
+        rights,
+    };
+    let config = cell::MemObj::from_bytes(&config).ok_or("sin memoria")?;
+    let (drv_a, drv_b) = cell::channel_create(nsos_contract::protocols::block::ID);
+    let module = |n| module(n).ok_or("falta un módulo del almacén");
+    let mut blk_caps = alloc::vec![
+        ports,
+        mem(&ring, cell::DMA_RIGHTS),
+        mem(&buf, cell::DMA_RIGHTS),
+        chan(drv_a)
+    ];
+    blk_caps.extend(dev.irq_cap()); // slot 5, si la línea se pudo entregar
+    cell::spawn("virtblk", module("virtblk")?, blk_caps).map_err(|_| "virtblk no arrancó")?;
+    let mut caps = alloc::vec![
+        chan(drv_b),
+        mem(&buf, nsos_abi::Rights::READ | nsos_abi::Rights::WRITE),
+        mem(&config, nsos_abi::Rights::READ)
+    ];
+    caps.extend(roots.into_iter().map(chan));
+    cell::spawn("almacen", module("almacen")?, caps).map_err(|_| "almacen no arrancó")?;
+    Ok(true)
+}
 
 /// Configuración de `red` (`nsos_abi::netcfg`): por DHCP (en la red de
 /// usuario de QEMU: 10.0.2.15/24, puerta de enlace 10.0.2.2, DNS 10.0.2.3),

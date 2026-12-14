@@ -579,3 +579,32 @@ contract! {
         server sends { Recv }
     }
 }
+
+contract! {
+    /// La cell `ssh` ↔ la consola: la clave del servidor SSH (`known_hosts`,
+    /// ver `docs/ssh.md`). La cell `ssh` parsea lo que manda el servidor, así
+    /// que no decide: manda el SHA-256 de la clave y espera la respuesta. La
+    /// consola mira su tabla (y, si la máquina no está, le pregunta a la
+    /// persona) y contesta (`KnownHosts.check`). Un pedido por vez
+    /// (`Contract.hostkey`).
+    pub contract hostkey {
+        messages {
+            /// La clave que presentó el servidor.
+            Check(1) {
+                /// SHA-256 de la clave pública en formato de cable (lo que
+                /// muestra `ssh-keygen -l`).
+                hash: [u8; 32],
+                /// El algoritmo (`ssh-ed25519`), para mostrarlo; va al
+                /// final: `Bytes` toma el resto del mensaje.
+                kind: Bytes<32>,
+            },
+            /// Seguir con la conexión.
+            Accept(2) {},
+            /// Cortar sin mandar nada más.
+            Reject(3) {},
+        }
+        start Ready;
+        client Ready { Check => Checking }
+        server Checking { Accept => Ready, Reject => Ready }
+    }
+}
