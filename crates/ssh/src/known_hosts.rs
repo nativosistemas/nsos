@@ -81,6 +81,13 @@ fn same_host(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
+/// ¿Es la misma clave? Con un recorrido de largo fijo en vez de `==`
+/// sobre los arreglos: con `==`, Kani daba resultados distintos para la
+/// misma comparación (`classify_matches`, `lookup_insert`).
+fn same_key(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
 /// Qué es una clave para la tabla.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {
@@ -162,7 +169,7 @@ impl<const N: usize> Table<N> {
     pub fn classify(&self, host: &[u8], port: u16, hash: &[u8; 32]) -> Verdict {
         match self.lookup(host, port) {
             None => Verdict::Unknown,
-            Some(k) if k == hash => Verdict::Known,
+            Some(k) if same_key(k, hash) => Verdict::Known,
             Some(k) => Verdict::Changed(*k),
         }
     }
@@ -399,6 +406,15 @@ mod proofs {
         t
     }
 
+    /// Lo mismo en las dos búsquedas: nada, o la misma clave.
+    fn same_entry(a: Option<&[u8; 32]>, b: Option<&[u8; 32]>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => same_key(x, y),
+            _ => false,
+        }
+    }
+
     /// Lo que se agregó se encuentra con esa clave.
     #[kani::proof]
     #[kani::unwind(34)]
@@ -409,8 +425,8 @@ mod proofs {
         let port: u16 = kani::any();
         let k: [u8; 32] = kani::any();
         if t.insert(host, port, &k).is_ok() {
-            assert!(t.lookup(host, port) == Some(&k));
-            assert!(t.classify(host, port, &k) == Verdict::Known);
+            assert!(t.lookup(host, port).is_some_and(|x| same_key(x, &k)));
+            assert!(matches!(t.classify(host, port, &k), Verdict::Known));
         }
     }
 
@@ -426,7 +442,7 @@ mod proofs {
         kani::assume(p1 != p2 || !same_host(h1, h2));
         let before = t.lookup(h2, p2).copied();
         let _ = t.insert(h1, p1, &kani::any());
-        assert!(t.lookup(h2, p2).copied() == before);
+        assert!(same_entry(t.lookup(h2, p2), before.as_ref()));
     }
 
     /// Lo que se sacó ya no está.
@@ -453,7 +469,7 @@ mod proofs {
         kani::assume(p1 != p2 || !same_host(h1, h2));
         let before = t.lookup(h2, p2).copied();
         t.remove(h1, p1);
-        assert!(t.lookup(h2, p2).copied() == before);
+        assert!(same_entry(t.lookup(h2, p2), before.as_ref()));
     }
 
     /// `classify` dice lo mismo que `lookup`: conocida solo con la misma
@@ -467,11 +483,11 @@ mod proofs {
         let port: u16 = kani::any();
         let k: [u8; 32] = kani::any();
         match t.classify(host, port, &k) {
-            Verdict::Known => assert!(t.lookup(host, port) == Some(&k)),
+            Verdict::Known => assert!(t.lookup(host, port).is_some_and(|x| same_key(x, &k))),
             Verdict::Unknown => assert!(t.lookup(host, port).is_none()),
             Verdict::Changed(old) => {
-                assert!(old != k);
-                assert!(t.lookup(host, port) == Some(&old));
+                assert!(!same_key(&old, &k));
+                assert!(t.lookup(host, port).is_some_and(|x| same_key(x, &old)));
             }
         }
     }
