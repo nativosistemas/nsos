@@ -444,6 +444,22 @@ fn timer_ticks() -> Result<(), &'static str> {
 }
 
 fn preemption() -> Result<(), &'static str> {
+    // TEMPORAL (medición en la CI): repetir la prueba y ver la cola de la
+    // distribución.
+    let mut worst = 0u64;
+    let mut fails = 0u64;
+    for rep in 0..40u64 {
+        let (r, took) = preemption_once(rep);
+        worst = worst.max(took);
+        if r.is_err() {
+            fails += 1;
+        }
+    }
+    kprint!("(peor {} ticks, {} fallos) ", worst, fails);
+    check(fails == 0, "no hubo apropiación")
+}
+
+fn preemption_once(rep: u64) -> (Result<(), &'static str>, u64) {
     // Tres hilos que nunca ceden la CPU: si los tres avanzan y se alternan,
     // el timer los está apropiando. Corren hasta ver `TARGET` alternancias
     // (con un plazo de 5 s), no una cantidad fija de ticks: si el host frena
@@ -452,15 +468,29 @@ fn preemption() -> Result<(), &'static str> {
     // sin que el scheduler anduviera mal.
     const TARGET: u64 = 6;
     let counters: Arc<[AtomicU64; 3]> = Arc::new(Default::default());
+    // Tick y núcleo de la primera vuelta de cada hilo (TEMPORAL).
+    let first: Arc<[AtomicU64; 6]> = Arc::new(Default::default());
     let last = Arc::new(AtomicU64::new(u64::MAX));
     let alternations = Arc::new(AtomicU64::new(0));
-    let end = time::ticks() + 5 * u64::from(crate::TIMER_HZ);
+    let t0 = time::ticks();
+    let n0 = time::now_ns();
+    let s0 = sched::switches();
+    let c0: [(u64, u64, u64); 2] = [crate::smp::cpu_stats(0), crate::smp::cpu_stats(1)];
+    let end = t0 + 5 * u64::from(crate::TIMER_HZ);
     for i in 0..3u64 {
-        let (c, l, a) = (counters.clone(), last.clone(), alternations.clone());
+        let (c, l, a, f) = (
+            counters.clone(),
+            last.clone(),
+            alternations.clone(),
+            first.clone(),
+        );
         sched::spawn("busy", move || {
             let ran_all = |c: &[AtomicU64; 3]| c.iter().all(|c| c.load(Ordering::Relaxed) > 0);
             while time::ticks() < end && (a.load(Ordering::Relaxed) < TARGET || !ran_all(&c)) {
-                c[i as usize].fetch_add(1, Ordering::Relaxed);
+                if c[i as usize].fetch_add(1, Ordering::Relaxed) == 0 {
+                    f[i as usize].store(time::ticks() + 1, Ordering::Relaxed);
+                    f[3 + i as usize].store(crate::smp::cpu() as u64, Ordering::Relaxed);
+                }
                 if l.swap(i, Ordering::Relaxed) != i {
                     a.fetch_add(1, Ordering::Relaxed);
                 }
@@ -469,14 +499,37 @@ fn preemption() -> Result<(), &'static str> {
         });
     }
     sched::wait_all();
-    check(
+    let took = time::ticks() - t0;
+    let r = check(
         counters.iter().all(|c| c.load(Ordering::Relaxed) > 0),
         "algún hilo no corrió",
-    )?;
-    check(
-        alternations.load(Ordering::Relaxed) >= TARGET,
-        "no hubo apropiación",
     )
+    .and_then(|_| {
+        check(
+            alternations.load(Ordering::Relaxed) >= TARGET,
+            "no hubo apropiación",
+        )
+    });
+    if r.is_err() || took > 30 {
+        let c1: [(u64, u64, u64); 2] = [crate::smp::cpu_stats(0), crate::smp::cpu_stats(1)];
+        let f = |i: usize| first[i].load(Ordering::Relaxed);
+        kprintln!(
+            "\n  [rep {}] {:?}: {} ticks, {} ms, {} cambios, alternancias {}, vueltas {:?}, primera (tick+1/núcleo) {}/{} {}/{} {}/{}, ticks por núcleo {} {}, espera máx {} {} us",
+            rep,
+            r,
+            took,
+            (time::now_ns() - n0) / 1_000_000,
+            sched::switches() - s0,
+            alternations.load(Ordering::Relaxed),
+            [0, 1, 2].map(|i| counters[i].load(Ordering::Relaxed)),
+            f(0).saturating_sub(t0), f(3), f(1).saturating_sub(t0), f(4), f(2).saturating_sub(t0), f(5),
+            c1[0].0 - c0[0].0,
+            c1[1].0 - c0[1].0,
+            c1[0].2 / 1000,
+            c1[1].2 / 1000,
+        );
+    }
+    (r, took)
 }
 
 fn yield_alternates() -> Result<(), &'static str> {
