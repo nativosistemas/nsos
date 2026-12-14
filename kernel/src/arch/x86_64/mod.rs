@@ -213,9 +213,7 @@ pub fn init_ap(index: usize) {
 /// Avisa al núcleo `index` que hay hilos listos (`crate::sched`): le manda
 /// una interrupción entre núcleos y, al atenderla, pasa por el scheduler.
 pub fn wake_cpu(index: usize) {
-    if core::hint::black_box(false) {
-        apic::send_wake(index)
-    } // prueba negativa: sin aviso
+    apic::send_wake(index);
 }
 
 /// Cede la CPU al scheduler mediante una interrupción de software.

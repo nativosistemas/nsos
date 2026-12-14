@@ -142,9 +142,7 @@ pub fn init_ap(index: usize) {
 /// una interrupción entre núcleos (una SGI) y, al atenderla, pasa por el
 /// scheduler.
 pub fn wake_cpu(index: usize) {
-    if core::hint::black_box(false) {
-        gic::send_wake(index)
-    } // prueba negativa: sin aviso
+    gic::send_wake(index);
 }
 
 /// Lee el device tree (antes de `mm::init`: el blob está en el HHDM de
