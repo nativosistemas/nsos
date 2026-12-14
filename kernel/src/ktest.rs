@@ -453,6 +453,9 @@ fn preemption() -> Result<(), &'static str> {
     } else {
         40
     }) {
+        // TEMPORAL: la consola escribiendo durante la prueba, como al
+        // principio del arranque (los dos fallos vistos fueron ahí).
+        kprintln!("{}", ".".repeat(1500));
         let (r, took) = preemption_once(rep);
         worst = worst.max(took);
         if r.is_err() {
