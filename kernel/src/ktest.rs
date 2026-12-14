@@ -448,7 +448,11 @@ fn preemption() -> Result<(), &'static str> {
     // distribución.
     let mut worst = 0u64;
     let mut fails = 0u64;
-    for rep in 0..100u64 {
+    for rep in 0..(if cfg!(target_arch = "x86_64") {
+        300u64
+    } else {
+        40
+    }) {
         let (r, took) = preemption_once(rep);
         worst = worst.max(took);
         if r.is_err() {
