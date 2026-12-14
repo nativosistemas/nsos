@@ -35,6 +35,10 @@ const TESTS: &[Test] = &[
         "smp: los hilos corren también en otros núcleos",
         smp_threads,
     ),
+    (
+        "smp: un hilo despertado corre enseguida en un núcleo libre",
+        wake_ipi,
+    ),
     ("ipc: extremo en su propia cola se libera", ipc_self_loop),
     ("ipc: ciclo de dos canales se libera", ipc_two_cycle),
     ("ipc: extremo alcanzable no se libera", ipc_reachable_kept),
@@ -576,6 +580,108 @@ fn smp_threads() -> Result<(), &'static str> {
     check(
         others.load(Ordering::Relaxed) > 0,
         "ningún hilo corrió en otro núcleo",
+    )
+}
+
+/// Con varios núcleos, un hilo despertado corre enseguida en un núcleo
+/// ocioso: el scheduler le avisa con una interrupción entre núcleos
+/// (`Scheduler::kick`) en vez de dejar el hilo en la cola hasta su próximo
+/// tick. Un hilo (`despertador`) despierta a otro (`dormido`) y espera, sin
+/// el lock grande y sin ceder su núcleo, a que corra: así el otro núcleo
+/// está libre y el único que puede correrlo. Sin el aviso, el dormido
+/// espera el primer tick de alguno de los dos núcleos (la mediana rondaría
+/// los 3 ms con ticks de 10 ms); con él, mucho menos que un milisegundo.
+fn wake_ipi() -> Result<(), &'static str> {
+    if crate::smp::online() < 2 {
+        kprint!("(un solo núcleo) ");
+        return Ok(());
+    }
+    const ROUNDS: usize = 20;
+    /// La mediana tiene que quedar por debajo de esto: un décimo de tick.
+    const MAX_MEDIAN_NS: u64 = 1_000_000_000 / crate::TIMER_HZ as u64 / 10;
+    let req = Arc::new(AtomicU64::new(0));
+    let ack = Arc::new(AtomicU64::new(0));
+    let ran_at = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicU64::new(0));
+    let lat = Arc::new(crate::sync::IrqSpinLock::new(Vec::with_capacity(ROUNDS)));
+    let received = || {
+        (0..crate::smp::MAX_CPUS)
+            .map(crate::smp::wakes)
+            .sum::<u64>()
+    };
+    let kicks0 = sched::kicks();
+    let wakes0 = received();
+    let (r, a, t, st) = (req.clone(), ack.clone(), ran_at.clone(), stop.clone());
+    // Duerme hasta que haya un pedido nuevo y anota cuándo corrió. Mira el
+    // pedido después de marcarse bloqueado: con el lock grande, el
+    // despertador no puede pedir entre medio sin verlo bloqueado.
+    let sleeper = sched::spawn("dormido", move || loop {
+        sched::block_current();
+        if r.load(Ordering::Acquire) > a.load(Ordering::Relaxed) || st.load(Ordering::Relaxed) != 0
+        {
+            sched::wake(sched::current());
+        } else {
+            crate::arch::yield_now();
+        }
+        if st.load(Ordering::Relaxed) != 0 {
+            break;
+        }
+        let n = r.load(Ordering::Acquire);
+        if n > a.load(Ordering::Relaxed) {
+            t.store(time::now_ns(), Ordering::Relaxed);
+            a.store(n, Ordering::Release);
+        }
+    });
+    let (r, a, t, st, l) = (
+        req.clone(),
+        ack.clone(),
+        ran_at.clone(),
+        stop.clone(),
+        lat.clone(),
+    );
+    sched::spawn("despertador", move || {
+        let spin_until = |end: u64, done: &dyn Fn() -> bool| {
+            crate::smp::unlocked(|| {
+                while !done() && time::now_ns() < end {
+                    core::hint::spin_loop();
+                }
+            })
+        };
+        for n in 1..=ROUNDS as u64 {
+            // Un rato para que el dormido se duerma y su núcleo quede libre.
+            spin_until(time::now_ns() + 2_000_000, &|| false);
+            r.store(n, Ordering::Release);
+            let t0 = time::now_ns();
+            sched::wake(sleeper);
+            spin_until(t0 + 100_000_000, &|| a.load(Ordering::Acquire) >= n);
+            let got = if a.load(Ordering::Acquire) >= n {
+                t.load(Ordering::Relaxed).saturating_sub(t0)
+            } else {
+                u64::MAX
+            };
+            l.lock().push(got);
+        }
+        st.store(1, Ordering::Relaxed);
+        sched::wake(sleeper);
+    });
+    sched::wait_all();
+    let mut lat = core::mem::take(&mut *lat.lock());
+    lat.sort_unstable();
+    check(lat.len() == ROUNDS, "faltan rondas")?;
+    check(lat[ROUNDS - 1] != u64::MAX, "el hilo despertado no corrió")?;
+    let median = lat[ROUNDS / 2];
+    kprint!(
+        "(mediana {} µs, máx {} µs, {} avisos, {} recibidos) ",
+        median / 1000,
+        lat[ROUNDS - 1] / 1000,
+        sched::kicks() - kicks0,
+        received() - wakes0
+    );
+    check(sched::kicks() > kicks0, "no se mandó ningún aviso")?;
+    check(received() > wakes0, "no llegó ningún aviso")?;
+    check(
+        median < MAX_MEDIAN_NS,
+        "el hilo despertado esperó el tick (sin aviso entre núcleos)",
     )
 }
 

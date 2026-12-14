@@ -214,10 +214,14 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    `mem_create` pone a cero los marcos, sin el lock para no sumar a esto;
    y un núcleo que recibe el lock de vuelta con un tick pendiente lo tiene
    hasta el tick siguiente, para que su hilo corra);
-   (b) un hilo despertado espera al próximo tick de un núcleo libre, y
-   `kill` sobre una cell que corre en otro núcleo surte efecto en su
+   (b) `kill` sobre una cell que corre en otro núcleo surte efecto en su
    próxima entrada al kernel o su próximo tick (a lo sumo una porción de
-   tiempo); (c) el kernel supone que el contador de tiempo (TSC o el
+   tiempo): los avisos entre núcleos (IPI) van solo a núcleos ociosos,
+   para que tomen enseguida un hilo despertado. Una cell que despierta
+   hilos sin parar puede hacer que el kernel mande avisos, pero solo a
+   núcleos que no hacen nada y como mucho uno por hilo listo
+   (`nsos_kcore::sched::kicks`, Kani: `kicks_are_sound`), así que no le
+   quita CPU a nadie; (c) el kernel supone que el contador de tiempo (TSC o el
    generic timer) está sincronizado entre núcleos, y en una máquina
    donde no lo esté los plazos se miden mal; (d) las interrupciones de
    dispositivos van todas al núcleo 0. `nosmp` arranca con uno solo.

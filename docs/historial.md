@@ -895,3 +895,31 @@ Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
 * Prueba negativa: sin la corrección, la prueba nueva falla en todas las
   repeticiones en x86_64, con TCG y con KVM (un hilo no corre nunca).
 
+## Avisos entre núcleos (hecho)
+
+Primera de las mejoras de SMP de la [hoja de ruta](hoja-de-ruta.md).
+
+* Antes, un hilo despertado quedaba en la cola hasta que algún núcleo
+  pasara por el scheduler: si el que lo despertaba seguía con lo suyo, un
+  núcleo ocioso lo tomaba recién en su próximo tick (hasta 10 ms).
+* Ahora, cuando quedan hilos listos (al despertar uno, al crear uno, o al
+  terminar de elegir con alguno de más en la cola), el scheduler le manda
+  una interrupción entre núcleos a un núcleo ocioso (`Scheduler::kick`). En
+  x86_64 es una IPI fija del APIC local (vector `0xF0`, al ID que cada
+  núcleo anota al prepararse); en ARM64, la SGI 0 del GIC (a la interfaz de
+  CPU que cada núcleo lee de `GICD_ITARGETSR0`; `GICC_EOIR` recibe ahora el
+  valor entero de `GICC_IAR`, que en una SGI lleva el núcleo que la mandó).
+  El núcleo avisado entra al kernel como con cualquier interrupción y pasa
+  por el scheduler.
+* A quién avisar lo decide `nsos_kcore::sched::kicks` (Kani:
+  `kicks_are_sound`): solo núcleos ociosos, ni el propio ni uno ya avisado
+  que todavía no pasó por el scheduler, y no más que los hilos listos; si
+  hay un núcleo ocioso sin avisar y un hilo sin núcleo avisado, se avisa a
+  alguno. El destino de un *handoff* no genera aviso: corre en el núcleo de
+  quien lo armó.
+* El modelo de `Smp.lean` no cambia: el aviso es una interrupción más, que
+  entra por la misma ruta (toma el lock grande antes de elegir).
+* ktest suma `smp: un hilo despertado corre enseguida en un núcleo libre`:
+  un hilo despierta a otro y espera sin el lock grande ni ceder su núcleo;
+  mide cuánto tarda el otro en correr (mediana de 20 rondas, menos de un
+  décimo de tick) y que los avisos se mandan y llegan.

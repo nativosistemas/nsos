@@ -42,10 +42,10 @@ de lo ya hecho está en el [historial](historial.md).
    almacén) ya andan. Sigue lo que queda abierto en el punto 18 del
    [modelo de amenazas](amenazas.md).
 3. SMP: el kernel corre en un núcleo a la vez (un lock grande, ver
-   [historial](historial.md)). Sigue: locks más finos donde el lock grande
-   se note, avisos entre núcleos (IPI) para que un hilo despertado no
-   espere el próximo tick de un núcleo libre, e interrupciones de
-   dispositivos repartidas entre núcleos.
+   [historial](historial.md)); un hilo despertado ya no espera el próximo
+   tick de un núcleo libre (avisos entre núcleos). Sigue: locks más finos
+   donde el lock grande se note, e interrupciones de dispositivos
+   repartidas entre núcleos.
 
 ## Riesgos
 

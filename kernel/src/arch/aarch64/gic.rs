@@ -1,7 +1,12 @@
 //! Controlador de interrupciones GICv2 (QEMU `virt` con `gic-version=2`;
 //! la Raspberry Pi 4 y la 5 también usan un GIC-400, que es GICv2).
+//!
+//! Avisos entre núcleos (`crate::smp`): la SGI [`WAKE_SGI`], que cada núcleo
+//! habilita en su interfaz y que [`send_wake`] manda por `GICD_SGIR` a la
+//! interfaz de CPU del destino (su bit, que cada núcleo lee de
+//! `GICD_ITARGETSR0` al prepararse).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nsos_kcore::platform::Region;
 
 const GICD_CTLR: u64 = 0x000;
@@ -11,6 +16,7 @@ const GICD_ICENABLER: u64 = 0x180;
 const GICD_IPRIORITYR: u64 = 0x400;
 const GICD_ITARGETSR: u64 = 0x800;
 const GICD_ICFGR: u64 = 0xC00;
+const GICD_SGIR: u64 = 0xF00;
 const GICC_CTLR: u64 = 0x000;
 const GICC_PMR: u64 = 0x004;
 const GICC_IAR: u64 = 0x00C;
@@ -19,8 +25,16 @@ const GICC_EOIR: u64 = 0x010;
 /// INTID que devuelve `ack` cuando no hay nada pendiente.
 pub const SPURIOUS: u32 = 1023;
 
+/// SGI del aviso entre núcleos (hay hilos listos: pasar por el scheduler).
+pub const WAKE_SGI: u32 = 0;
+
 static GICD: AtomicU64 = AtomicU64::new(0);
 static GICC: AtomicU64 = AtomicU64::new(0);
+
+/// Bit de la interfaz de CPU de cada núcleo, por índice (`smp::cpu`), para
+/// `GICD_SGIR`.
+static TARGETS: [AtomicU32; crate::smp::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; crate::smp::MAX_CPUS];
 
 fn write(base: &AtomicU64, off: u64, v: u32) {
     // SAFETY: `base` es un bloque del GIC mapeado como dispositivo por
@@ -52,10 +66,20 @@ pub fn init(gicd: Region, gicc: Region) {
 }
 
 /// Habilita la interfaz de CPU del núcleo actual (cada núcleo tiene la
-/// suya, en la misma dirección).
+/// suya, en la misma dirección) y su SGI de aviso, y anota su bit para
+/// [`send_wake`]: `GICD_ITARGETSR0` es de cada núcleo y da el suyo.
 pub fn init_cpu() {
     write(&GICC, GICC_PMR, 0xFF);
     write(&GICC, GICC_CTLR, 1);
+    TARGETS[super::cpu_index()].store(read(&GICD, GICD_ITARGETSR) & 0xFF, Ordering::Relaxed);
+    enable(WAKE_SGI);
+}
+
+/// Manda el aviso entre núcleos ([`WAKE_SGI`]) al núcleo `index`.
+pub fn send_wake(index: usize) {
+    let target = TARGETS[index].load(Ordering::Relaxed);
+    // Filtro 0: a los núcleos de la lista; la SGI va en los bits 0..4.
+    write(&GICD, GICD_SGIR, (target << 16) | WAKE_SGI);
 }
 
 /// Habilita la interrupción `id` (SGI/PPI/SPI) con prioridad media. Las
@@ -106,12 +130,19 @@ pub fn disable(id: u32) {
     write(&GICD, GICD_ICENABLER + 4 * (id as u64 / 32), 1 << (id % 32));
 }
 
-/// Reconoce la interrupción pendiente de mayor prioridad.
+/// Reconoce la interrupción pendiente de mayor prioridad. Devuelve el valor
+/// entero de `GICC_IAR`: el INTID (bits 0..9, ver [`intid`]) y, en una SGI,
+/// el núcleo que la mandó (bits 10..12), que [`eoi`] tiene que devolver.
 pub fn ack() -> u32 {
-    read(&GICC, GICC_IAR) & 0x3FF
+    read(&GICC, GICC_IAR) & 0x1FFF
 }
 
-/// Fin de interrupción.
-pub fn eoi(id: u32) {
-    write(&GICC, GICC_EOIR, id);
+/// El INTID de un valor de [`ack`].
+pub fn intid(iar: u32) -> u32 {
+    iar & 0x3FF
+}
+
+/// Fin de interrupción, con el valor que dio [`ack`].
+pub fn eoi(iar: u32) {
+    write(&GICC, GICC_EOIR, iar);
 }

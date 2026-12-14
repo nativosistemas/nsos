@@ -4,6 +4,10 @@
 //! del APIC local en modo periódico para el scheduler, uno por núcleo. La frecuencia del timer
 //! (y de paso la del TSC) se mide contra el canal 2 del PIT.
 //!
+//! Avisos entre núcleos (`crate::smp`): cada núcleo anota el ID de su APIC
+//! local ([`register_cpu`]) y [`send_wake`] le manda a otro una IPI fija con
+//! [`WAKE_VECTOR`] por el ICR.
+//!
 //! # Invariantes (`unsafe`)
 //! - Los registros del APIC se acceden con lecturas/escrituras volátiles de
 //!   32 bits dentro de la página MMIO mapeada sin caché por `mm::map_mmio`.
@@ -12,16 +16,21 @@
 
 use super::cpu;
 use super::port::Port;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Vector del timer del APIC.
 pub const TIMER_VECTOR: u8 = 32;
 /// Vector de interrupción espuria.
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
+/// Vector del aviso entre núcleos (hay hilos listos: pasar por el
+/// scheduler).
+pub const WAKE_VECTOR: u8 = 0xF0;
 
 const REG_ID: usize = 0x20;
 const REG_EOI: usize = 0xB0;
 const REG_SVR: usize = 0xF0;
+const REG_ICR_LOW: usize = 0x300;
+const REG_ICR_HIGH: usize = 0x310;
 const REG_LVT_TIMER: usize = 0x320;
 const REG_TIMER_INIT: usize = 0x380;
 const REG_TIMER_CURRENT: usize = 0x390;
@@ -32,6 +41,9 @@ static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 /// Cuenta inicial del timer (lo calibra el BSP; la usan todos los núcleos).
 static PER_TICK: AtomicU64 = AtomicU64::new(0);
+/// ID del APIC local de cada núcleo, por índice (`smp::cpu`).
+static APIC_IDS: [AtomicU32; crate::smp::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; crate::smp::MAX_CPUS];
 
 fn read(reg: usize) -> u32 {
     // SAFETY: ver invariantes del módulo.
@@ -99,6 +111,7 @@ pub fn init(hz: u32) {
     BASE.store(virt, Ordering::Relaxed);
 
     write(REG_SVR, 0x100 | SPURIOUS_VECTOR as u32); // habilitar APIC
+    register_cpu(0);
 
     // Calibración: cuántos ticks del timer (div 16) y del TSC hay en 10 ms.
     write(REG_TIMER_DIV, 0x3);
@@ -136,9 +149,27 @@ pub fn eoi() {
 }
 
 /// ID del APIC local.
-#[allow(dead_code)]
 pub fn id() -> u32 {
     read(REG_ID) >> 24
+}
+
+/// Anota el ID del APIC local del núcleo actual como el del núcleo
+/// `index` (lo usa [`send_wake`]). Cada núcleo, al prepararse.
+pub fn register_cpu(index: usize) {
+    APIC_IDS[index].store(id(), Ordering::Relaxed);
+}
+
+/// Manda el aviso entre núcleos ([`WAKE_VECTOR`]) al núcleo `index`. Con
+/// las interrupciones apagadas: el ICR es de este núcleo y se escribe en
+/// dos partes.
+pub fn send_wake(index: usize) {
+    // Espera que salga un envío anterior (bit 12: entrega pendiente).
+    while read(REG_ICR_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+    }
+    write(REG_ICR_HIGH, APIC_IDS[index].load(Ordering::Relaxed) << 24);
+    // Fija, destino físico, por flanco, "assert" (bit 14).
+    write(REG_ICR_LOW, WAKE_VECTOR as u32 | (1 << 14));
 }
 
 /// Llamado por el handler del timer. Cuenta solo los del BSP: cada núcleo
