@@ -34,10 +34,16 @@ pub fn base64(data: &[u8], out: &mut [u8]) -> Option<usize> {
 
 /// La huella de una clave pública en formato de cable.
 pub fn of_wire(key: &[u8]) -> [u8; LEN] {
+    format(&sha256(key))
+}
+
+/// La huella a partir del SHA-256 de la clave (lo que guarda
+/// `known_hosts`).
+pub fn format(hash: &[u8; 32]) -> [u8; LEN] {
     let mut out = [0u8; LEN];
     out[..7].copy_from_slice(b"SHA256:");
     // 32 bytes dan exactamente 43 caracteres.
-    let _ = base64(&sha256(key), &mut out[7..]);
+    let _ = base64(hash, &mut out[7..]);
     out
 }
 

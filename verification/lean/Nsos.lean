@@ -23,3 +23,4 @@ import Nsos.Smp
 import Nsos.Clock
 import Nsos.Iommu
 import Nsos.IntRemap
+import Nsos.KnownHosts

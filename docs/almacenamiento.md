@@ -166,8 +166,11 @@ de particiones que le dé a cada uno solo su rango de bloques.
 
 * Un objeto se escribe entero (hasta 64 KiB); no hay escrituras parciales
   ni borrado. Hasta 30 objetos y 64 MiB de disco.
-* Un pedido a la vez, sin interrupciones (el driver y el almacén sondean).
+* Un pedido a la vez, sin interrupciones (el driver sondea; el almacén
+  espera con `wait` en sus raíces y handles).
 * Los hashes detectan daños y escrituras a medias, no a alguien que
   reescribe el disco a propósito. Ver `docs/amenazas.md`.
-* Las raíces las reparte el kernel al arrancar. Un supervisor que las cree
+* Las raíces las reparte el kernel al arrancar. Con la consola
+  (`boot_store`, modo `S`), la cell `consola` recibe la raíz del dueño 1 y
+  guarda ahí el objeto `known_hosts` ([ssh.md](ssh.md)). Un supervisor que las cree
   (y las cuotas por dueño) quedan para después.

@@ -762,14 +762,9 @@ pub fn run_migration(origin: bool) -> bool {
     ok
 }
 
-/// virtio-blk (PCI legacy, `1af4:1001`): el disco del almacén.
-const VIRTIO_BLK: (u16, u16) = (0x1AF4, 0x1001);
-
-/// Almacenamiento: el kernel descubre el disco virtio y entrega sus
-/// recursos al driver `virtblk`. El búfer de datos es un solo objeto
-/// `Memory` con dos capacidades: la del driver (con `CONTROL`, para DMA) y
-/// la del `almacen` (sin `CONTROL`). Al `almacen` le da además un canal con
-/// el driver y las raíces de los dueños 1 (`escritor`) y 2 (`curioso`).
+/// Almacenamiento: el kernel descubre el disco virtio y arranca el driver
+/// `virtblk` y el `almacen` (`boot_store`), con las raíces de los dueños 1
+/// (`escritor`) y 2 (`curioso`).
 ///
 /// `mode` (de `almacen=...` en la línea de comandos): `escribir:N`,
 /// `verificar`, `caer:N` (caída simulada antes del superbloque de la
@@ -814,48 +809,22 @@ pub fn run_store(mode: &str) -> bool {
             object: KObject::Channel(e),
             rights: cell::ENDPOINT_RIGHTS,
         };
-        let dev = crate::pci::find(VIRTIO_BLK.0, VIRTIO_BLK.1).ok_or("no hay virtio-blk")?;
-        let (base, len) = dev.io_bar(0).ok_or("virtio-blk sin BAR0 de E/S")?;
-        dev.enable_io_and_dma();
-        kprintln!("pci: virtio-blk en puertos {:#x}+{:#x}", base, len);
-        let ports = Cap {
-            object: KObject::IoPorts(Arc::new(cell::PortRange { base, len })),
-            rights: cell::PORT_RIGHTS,
-        };
-        let ring = dev.dma_obj(5).ok_or("sin memoria contigua para DMA")?;
-        let buf = dev.dma_obj(1).ok_or("sin memoria contigua para DMA")?;
-        let mem = |m: &Arc<cell::MemObj>, rights| Cap {
-            object: KObject::Memory(m.clone()),
-            rights,
-        };
         let allow_format = (code != b'v') as u8;
         let config = cell::MemObj::from_bytes(&[code, n, allow_format]).ok_or("sin memoria")?;
-        let (drv_a, drv_b) = cell::channel_create(protocols::block::ID);
         let (root1_a, root1_b) = cell::channel_create(protocols::store_root::ID);
         let (root2_a, root2_b) = cell::channel_create(protocols::store_root::ID);
         let (peer_a, peer_b) = cell::channel_create(protocols::store_share::ID);
         let module = |n| crate::module(n).ok_or("falta un módulo del almacén");
-        let mut blk_caps = alloc::vec![
-            ports,
-            mem(&ring, cell::DMA_RIGHTS),
-            mem(&buf, cell::DMA_RIGHTS),
-            chan(drv_a)
+        if !crate::boot_store([code, n, allow_format], alloc::vec![root1_a, root2_a])? {
+            return Err("no hay virtio-blk");
+        }
+        let mut caps = alloc::vec![
+            chan(root1_b),
+            Cap {
+                object: KObject::Memory(config),
+                rights: Rights::READ,
+            }
         ];
-        blk_caps.extend(dev.irq_cap()); // slot 5, si la línea se pudo entregar
-        cell::spawn("virtblk", module("virtblk")?, blk_caps).map_err(|_| "virtblk no arrancó")?;
-        cell::spawn(
-            "almacen",
-            module("almacen")?,
-            alloc::vec![
-                chan(drv_b),
-                mem(&buf, Rights::READ | Rights::WRITE),
-                mem(&config, Rights::READ),
-                chan(root1_a),
-                chan(root2_a)
-            ],
-        )
-        .map_err(|_| "almacen no arrancó")?;
-        let mut caps = alloc::vec![chan(root1_b), mem(&config, Rights::READ)];
         if with_curioso {
             caps.push(chan(peer_a));
         }

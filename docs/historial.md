@@ -838,3 +838,31 @@ Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
 * `tools/dns-test.py` (en `make smoke` y `make smoke-arm`): DHCP con
   `dns=`, y `ip=` sin DHCP ni servidor de nombres. Tres mutaciones en el
   kernel y en `red` la hacen fallar. Ver [red.md](red.md).
+
+## `known_hosts` para SSH (hecho)
+
+* La consola guarda la huella SHA-256 de la clave de cada servidor SSH
+  (máquina y puerto) en el objeto `known_hosts` del almacén. Una clave
+  conocida pasa sin preguntar; una nueva se muestra y se pregunta (s/n); una
+  que cambió se rechaza con un aviso y no se pregunta. `claves` lista las
+  guardadas y `olvidar <máquina> [puerto]` borra una.
+* Modelo primero: `KnownHosts.lean` (`known_only_same_key`: sin preguntar
+  solo pasa la misma clave; `accept_sound`, `no_silent_change`: una
+  entrada solo cambia porque alguien dijo que sí o la olvidó). Mutaciones:
+  aceptar una clave cambiada, preguntar ante una clave cambiada y guardar
+  una clave rechazada.
+* Contrato `hostkey` (`Check` → `Accept` | `Reject`, cota 1): la cell
+  `ssh` pregunta y la consola decide; la cell `ssh` no ve el almacén. La
+  mutación `hostkeyNoWait` (mandar otro `Check` sin respuesta) hace
+  fallar el control.
+* Kani sobre la tabla (`crates/ssh/src/known_hosts.rs`): buscar después de
+  agregar o borrar, la clasificación y que `decode` acepte solo lo que
+  `encode` produce.
+* El almacén ya no gira con `yield`: espera en sus raíces y handles. Sus
+  raíces 4 y 5 son opcionales, y el kernel arranca virtio-blk y el almacén
+  también con la consola (`boot_store`), con la raíz del dueño 1 para ella.
+  Sin disco, la consola sigue y guarda las claves solo en memoria.
+* `tools/ssh-test.py` arranca dos veces con el mismo disco: rechazar la
+  clave, aceptarla, verla en `claves` después de reiniciar, cambiar la clave
+  del servidor (aviso, sin preguntar ni autenticar), `olvidar` y aceptar la
+  nueva. Ver [ssh.md](ssh.md).

@@ -90,6 +90,8 @@ name = "cell-consola"
 version = "0.1.0"
 dependencies = [
  "nsos-rt",
+ "nsos-ssh",
+ "nsos-store",
 ]
 
 [[package]]

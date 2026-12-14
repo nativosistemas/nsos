@@ -11,9 +11,10 @@
 //! búfer.
 //!
 //! Reglas:
-//! * La clave del servidor se muestra (huella `SHA256:`, como OpenSSH) y la
-//!   conexión sigue solo si la persona contesta `s`. Sin `known_hosts`:
-//!   se pregunta cada vez.
+//! * La clave del servidor se le pasa a [`Term::hostkey`] (su SHA-256) y la
+//!   conexión sigue solo si contesta que sí. En nsos decide la consola,
+//!   con su `known_hosts` ([`crate::known_hosts`]); lo que hace si no se
+//!   cambia es mostrar la huella (`SHA256:`, como OpenSSH) y preguntar.
 //! * Solo contraseña, como mucho [`PASSWORD_TRIES`] intentos; no se
 //!   muestra al teclearla y se borra después de mandarla.
 //! * Una shell con pty de 80×24.
@@ -22,6 +23,7 @@
 use crate::escape::{Action, Escape};
 use crate::fingerprint;
 use heapless::{Deque, String};
+use nsos_link::sha256::sha256;
 use sunset::{ChanData, ChanHandle, CliEvent, Event, Pty, Runner};
 
 /// Tamaño de cada búfer de [`Runner`]: tiene que entrar el paquete SSH más
@@ -40,6 +42,29 @@ pub trait Term {
     fn write(&mut self, b: &[u8]);
     /// Espera una tecla. `None` si la terminal se cerró.
     fn read_key(&mut self) -> Option<u8>;
+
+    /// ¿Se acepta la clave del servidor? `kind` es el algoritmo
+    /// (`ssh-ed25519`) y `hash` el SHA-256 de la clave en formato de
+    /// cable. `None` si ya no se puede contestar (la terminal se cerró).
+    ///
+    /// Lo que hace si no se cambia: muestra la huella y pregunta.
+    fn hostkey(&mut self, kind: &[u8], hash: &[u8; 32]) -> Option<bool> {
+        self.write(b"clave del servidor (");
+        self.write(kind);
+        self.write(b"):\r\n  ");
+        self.write(&fingerprint::format(hash));
+        self.write("\r\n¿es la que esperás? (s/n) ".as_bytes());
+        loop {
+            let k = self.read_key()?;
+            let yes = match k {
+                b's' | b'S' => true,
+                b'n' | b'N' => false,
+                _ => continue,
+            };
+            self.write(&[k, b'\r', b'\n']);
+            return Some(yes);
+        }
+    }
 }
 
 /// Cómo terminó la sesión.
@@ -182,27 +207,20 @@ impl<'a> Session<'a> {
                             let mut kind = [0u8; 32];
                             let l = name.len().min(32);
                             kind[..l].copy_from_slice(&name.as_bytes()[..l]);
-                            Ok((fingerprint::of_wire(&wire[..n]), kind, l))
+                            Ok((sha256(&wire[..n]), kind, l))
                         }) {
                             Err(e) => Err(e),
-                            Ok((fp, kind, l)) => {
-                                term.write(b"clave del servidor (");
-                                term.write(&kind[..l]);
-                                term.write(b"):\r\n  ");
-                                term.write(&fp);
-                                term.write("\r\n¿es la que esperás? (s/n) ".as_bytes());
-                                match ask_yes_no(term) {
-                                    Some(true) => h.accept().map_err(End::Error),
-                                    Some(false) => {
-                                        let _ = h.reject();
-                                        Err(End::HostkeyRejected)
-                                    }
-                                    None => {
-                                        let _ = h.reject();
-                                        Err(End::TermClosed)
-                                    }
+                            Ok((hash, kind, l)) => match term.hostkey(&kind[..l], &hash) {
+                                Some(true) => h.accept().map_err(End::Error),
+                                Some(false) => {
+                                    let _ = h.reject();
+                                    Err(End::HostkeyRejected)
                                 }
-                            }
+                                None => {
+                                    let _ = h.reject();
+                                    Err(End::TermClosed)
+                                }
+                            },
                         }
                     }
                     Event::Cli(CliEvent::Banner(b)) => {
@@ -336,20 +354,6 @@ impl<'a> Session<'a> {
             }
         }
         Ok(moved)
-    }
-}
-
-/// Lee `s` o `n` (en mayúscula también) y lo muestra; ignora lo demás.
-fn ask_yes_no(term: &mut impl Term) -> Option<bool> {
-    loop {
-        let k = term.read_key()?;
-        let yes = match k {
-            b's' | b'S' => true,
-            b'n' | b'N' => false,
-            _ => continue,
-        };
-        term.write(&[k, b'\r', b'\n']);
-        return Some(yes);
     }
 }
 

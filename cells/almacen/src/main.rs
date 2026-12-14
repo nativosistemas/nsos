@@ -15,22 +15,27 @@
 //! 2. `Memory` (lectura y escritura, sin `CONTROL`): el búfer que el driver
 //!    usa para DMA, compartido.
 //! 3. `Memory` de solo lectura con la configuración (`[modo, n, formatear]`).
-//! 4. y 5. Raíces de los dueños 1 y 2.
+//! 4. y 5. Raíces de los dueños 1 y 2 (puede faltar una: la consola le
+//!    da solo la del dueño 1, para `known_hosts`).
 //!
 //! Modo `c` (prueba de caídas): en la escritura número `n` después de
 //! montar, la cell termina justo antes de escribir el superbloque, como si
 //! se cortara la luz (los datos y la tabla nuevos ya están en el disco).
 //!
-//! Termina con 0 cuando todos sus clientes cerraron raíces y handles.
+//! Sin pedidos, espera (`wait`) a que llegue alguno por una raíz o un
+//! handle, sin gastar procesador. Termina con 0 cuando todos sus clientes
+//! cerraron raíces y handles.
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
 
+use nsos_rt::abi::cap::signals;
+use nsos_rt::abi::syscall::{WaitItem, WAIT_FOREVER};
 use nsos_rt::abi::Rights;
 use nsos_rt::contract::protocols::{block, store_obj, store_root};
 use nsos_rt::contract::{Chan, Endpoint, RecvError, RecvResult};
-use nsos_rt::{bootstrap, exit, mem_map, println, yield_now, Mapped, Sys};
+use nsos_rt::{bootstrap, exit, mem_map, println, wait, wait_item, Mapped, Sys};
 use nsos_store::handles::{Handles, MAX_HANDLES};
 use nsos_store::layout::Name;
 use nsos_store::proto;
@@ -43,6 +48,10 @@ const BUF_VADDR: u64 = 0x2000_0000;
 const CONFIG_VADDR: u64 = 0x2100_0000;
 const CLIENT_VADDR: u64 = 0x3000_0000;
 const ROOTS: usize = 2;
+/// Cuántos canales mira `wait` de una vez (el máximo del kernel).
+const WAIT_MAX: usize = 16;
+/// Si hay más canales abiertos que esos, se vuelve a mirar cada tanto.
+const WAIT_SOME_NS: u64 = 1_000_000;
 
 /// Código de salida de una caída simulada.
 const CRASH_EXIT: i32 = 7;
@@ -413,9 +422,30 @@ impl Server {
                 return;
             }
             if idle {
-                yield_now();
+                self.sleep();
             }
         }
+    }
+
+    /// Espera a que llegue algo (o se cierre) por alguna raíz o handle.
+    fn sleep(&self) {
+        let mut items = [WaitItem::default(); WAIT_MAX];
+        let mut n = 0;
+        let mut more = false;
+        let chans = self.roots.iter().flatten().map(|c| c.handle());
+        let chans = chans.chain(self.eps.iter().flatten().map(|c| c.handle()));
+        for h in chans {
+            if n == WAIT_MAX {
+                more = true;
+                break;
+            }
+            items[n] = wait_item(h, signals::READABLE | signals::PEER_CLOSED);
+            n += 1;
+        }
+        let _ = wait(
+            &mut items[..n],
+            if more { WAIT_SOME_NS } else { WAIT_FOREVER },
+        );
     }
 }
 
@@ -488,13 +518,17 @@ fn main() -> i32 {
         );
     }
     store_arm(&mut store);
-    let (Ok(r1), Ok(r2)) = (Root::open(Sys, bootstrap(4)), Root::open(Sys, bootstrap(5))) else {
+    let (r1, r2) = (
+        Root::open(Sys, bootstrap(4)).ok(),
+        Root::open(Sys, bootstrap(5)).ok(),
+    );
+    if r1.is_none() && r2.is_none() {
         println!("almacen: las raíces no son canales");
         return 7;
-    };
+    }
     let mut s = Server {
         store,
-        roots: [Some(r1), Some(r2)],
+        roots: [r1, r2],
         handles: Handles::new(),
         eps: [const { None }; MAX_HANDLES],
     };

@@ -6,9 +6,15 @@ edition.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[features]
+default = ["session"]
+# La sesión (sobre sunset). Sin ella quedan la huella, `known_hosts` y el
+# escape: lo que usa la consola.
+session = ["dep:sunset", "dep:heapless"]
+
 [dependencies]
-sunset = { version = "=0.6.0", default-features = false }
-heapless = "0.9"
+sunset = { version = "=0.6.0", default-features = false, optional = true }
+heapless = { version = "0.9", optional = true }
 nsos-link = { path = "../link" }
 
 [dev-dependencies]

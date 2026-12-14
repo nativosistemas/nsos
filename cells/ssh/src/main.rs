@@ -8,10 +8,14 @@
 //! 2. La conexión TCP con el servidor, ya abierta (cliente de
 //!    `tcp_data`): la pidió la consola a `red`.
 //! 3. Un `Memory` de solo lectura con `usuario\nhost`.
+//! 4. El canal para preguntarle a la consola por la clave del servidor
+//!    (cliente de `hostkey`): esta cell manda el SHA-256 de la clave y la
+//!    consola, que tiene el `known_hosts`, decide si se sigue.
 //!
 //! No tiene el canal de pedidos de `red` (no abre otras conexiones), ni la
-//! terminal de verdad, ni nada más: lo que manda un servidor hostil lo
-//! parsea esta cell, y si la rompe, eso es todo lo que alcanza.
+//! terminal de verdad, ni el almacén (no puede tocar `known_hosts`), ni
+//! nada más: lo que manda un servidor hostil lo parsea esta cell, y si la
+//! rompe, eso es todo lo que alcanza.
 //!
 //! Termina con 0 si la sesión terminó bien (el servidor cerró, `~.`, o la
 //! persona no aceptó la clave), 1 si no pudo entrar y 2 si hubo un error.
@@ -23,7 +27,7 @@
 use nsos_rt::abi::cap::signals;
 use nsos_rt::abi::syscall::WAIT_FOREVER;
 use nsos_rt::abi::Rights;
-use nsos_rt::contract::protocols::{tcp_data, terminal};
+use nsos_rt::contract::protocols::{hostkey, tcp_data, terminal};
 use nsos_rt::contract::{Bytes, Chan, RecvError};
 use nsos_rt::{bootstrap, mem_map, memory, wait, wait_item, Sys};
 use nsos_ssh::session::BUF;
@@ -31,6 +35,7 @@ use nsos_ssh::{End, Session};
 
 type TermChan = Chan<Sys, terminal::client::Open>;
 type Data = Chan<Sys, tcp_data::client::Open>;
+type HostkeyChan = Chan<Sys, hostkey::client::Ready>;
 
 const CONFIG_VADDR: u64 = 0x2000_0000;
 /// Lo más que se lee de la configuración.
@@ -42,6 +47,7 @@ nsos_rt::entry!(main);
 /// respuesta (`read_key`) y sobran, quedan para después.
 struct Term {
     chan: Option<TermChan>,
+    hostkey: Option<HostkeyChan>,
     early: [u8; 224],
     early_len: usize,
     early_pos: usize,
@@ -106,6 +112,23 @@ impl nsos_ssh::Term for Term {
             }
         }
     }
+
+    /// Le pregunta a la consola. Si el canal falla, no se acepta.
+    fn hostkey(&mut self, kind: &[u8], hash: &[u8; 32]) -> Option<bool> {
+        let h = self.hostkey.take()?;
+        let kind = Bytes::new(&kind[..kind.len().min(32)])?;
+        match h.call(hostkey::Check { hash: *hash, kind }) {
+            Ok(hostkey::client::recv::Checking::Accept(h, _)) => {
+                self.hostkey = Some(h);
+                Some(true)
+            }
+            Ok(hostkey::client::recv::Checking::Reject(h, _)) => {
+                self.hostkey = Some(h);
+                Some(false)
+            }
+            Err(_) => None,
+        }
+    }
 }
 
 /// Manda por TCP lo que la sesión tenga para mandar. `false` si la
@@ -146,14 +169,16 @@ fn config() -> Option<([u8; CONFIG_MAX], usize, usize)> {
 }
 
 fn main() -> i32 {
-    let (Ok(chan), Ok(data)) = (
+    let (Ok(chan), Ok(data), Ok(hk)) = (
         TermChan::open(Sys, bootstrap(1)),
         Data::open(Sys, bootstrap(2)),
+        HostkeyChan::open(Sys, bootstrap(4)),
     ) else {
         return 2;
     };
     let mut term = Term {
         chan: Some(chan),
+        hostkey: Some(hk),
         early: [0; 224],
         early_len: 0,
         early_pos: 0,

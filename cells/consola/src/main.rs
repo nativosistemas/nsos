@@ -13,25 +13,34 @@
 //! Capacidad de arranque 3, si hay red: la imagen de la cell `ssh`, que
 //! arranca el comando `ssh` (ver `docs/ssh.md`).
 //!
+//! Capacidad de arranque 4, si hay almacén: la raíz del dueño 1 (cliente
+//! de `store_root`), donde se guardan las claves conocidas de servidores
+//! SSH ([`known`]). Sin ella, valen hasta que se apague.
+//!
 //! Edición mínima: letras ASCII, borrar (`DEL` o `BS`) y Enter (`CR` o `LF`).
 //! Comandos: `ayuda`, `eco <texto>`, `tiempo`, `red`, `dns <nombre> [servidor]`,
 //! `tcp <máquina> <puerto> <texto>`, `ssh usuario@máquina [puerto]`,
-//! `limpiar`, `salir`. La máquina va en números (`10.0.2.2`) o por nombre
-//! (`nsos.ar`, que se resuelve por DNS).
+//! `claves`, `olvidar <máquina> [puerto]`, `limpiar`, `salir`. La máquina va
+//! en números (`10.0.2.2`) o por nombre (`nsos.ar`, que se resuelve por
+//! DNS).
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
 
+mod known;
+
 use nsos_rt::abi::cap::{signals, CapHandle};
 use nsos_rt::abi::syscall::{cell_state, flags::NONBLOCK, WAIT_FOREVER};
 use nsos_rt::abi::Rights;
-use nsos_rt::contract::protocols::{tcp, tcp_data, tcp_source, terminal};
+use nsos_rt::contract::protocols::{hostkey, tcp, tcp_data, tcp_source, terminal};
 use nsos_rt::contract::{Bytes, Chan, RecvError, TrySendError};
 use nsos_rt::{
     bootstrap, cap_drop, cap_dup, cell_kill, cell_spawn_with_quota, cell_status,
     channel_create_for, clock_ns, mem_create, mem_map, mem_unmap, wait, wait_item, Sys,
 };
+use nsos_ssh::fingerprint;
+use nsos_ssh::known_hosts::{self, Verdict};
 
 type Term = Chan<Sys, terminal::client::Open>;
 type Tcp = Chan<Sys, tcp::client::Ready>;
@@ -55,6 +64,8 @@ struct Shell {
     after_cr: bool,
     /// Pedidos de conexión a `red`, si hay red.
     net: Option<Tcp>,
+    /// Las claves conocidas de servidores SSH.
+    known: known::Known,
 }
 
 impl Shell {
@@ -137,6 +148,8 @@ impl Shell {
                      dns <nombre> [servidor]  la dirección de un nombre\n  \
                      tcp <máquina> <puerto> <texto>  manda el texto por TCP y muestra la respuesta\n  \
                      ssh <usuario>@<máquina> [puerto]  se conecta por SSH (~. corta)\n  \
+                     claves         las claves conocidas de servidores SSH\n  \
+                     olvidar <máquina> [puerto]  olvida la clave de un servidor SSH\n  \
                      limpiar        borra la pantalla\n  \
                      salir          termina la consola\n"
                         .as_bytes(),
@@ -163,6 +176,8 @@ impl Shell {
             b"dns" => self.dns(arg),
             b"tcp" => self.tcp(arg),
             b"ssh" => self.ssh(arg),
+            b"claves" => self.claves(),
+            b"olvidar" => self.olvidar(arg),
             b"limpiar" => {
                 self.out(b"\x1b[2J\x1b[H");
             }
@@ -421,12 +436,20 @@ const SSH_CONFIG_VADDR: u64 = 0x3000_0000;
 const USER_MAX: usize = 64;
 
 type Relay = Chan<Sys, terminal::server::Open>;
+type Hostkey = Chan<Sys, hostkey::server::Ready>;
+
+/// A qué servidor se conecta la cell `ssh`: como lo escribió la persona.
+struct Target<'a> {
+    host: &'a [u8],
+    port: u16,
+}
 
 impl Shell {
     /// `ssh usuario@máquina [puerto]`: abre la conexión, arranca la cell `ssh`
     /// con ella y le pasa el teclado hasta que termine (ver `docs/ssh.md`).
-    /// La cell no tiene más que esa conexión, su terminal y la
-    /// configuración: lo que mande un servidor hostil lo parsea ella.
+    /// La cell no tiene más que esa conexión, su terminal, la configuración
+    /// y el canal para preguntar por la clave del servidor: lo que mande un
+    /// servidor hostil lo parsea ella, pero la clave la decide la consola.
     fn ssh(&mut self, arg: &[u8]) {
         let mut words = arg.split(|&c| c == b' ').filter(|w| !w.is_empty());
         let target = words.next().unwrap_or(&[]);
@@ -444,6 +467,10 @@ impl Shell {
             self.out("uso: ssh usuario@máquina [puerto]\n".as_bytes());
             return;
         }
+        if !known_hosts::valid_host(host) {
+            self.out("máquina inválida\n".as_bytes());
+            return;
+        }
         if user.is_empty() || user.len() > USER_MAX || !user.iter().all(|c| c.is_ascii_graphic()) {
             self.out("usuario inválido\n".as_bytes());
             return;
@@ -451,6 +478,12 @@ impl Shell {
         let Some(ip) = self.host(host) else {
             return;
         };
+        if !self.known.load() {
+            self.out(
+                "no pude leer las claves conocidas del almacén; las de ahora no se guardan\n"
+                    .as_bytes(),
+            );
+        }
         let Some(cfg) = config(user, host) else {
             self.out("ssh: sin memoria\n".as_bytes());
             return;
@@ -469,25 +502,198 @@ impl Shell {
             let _ = cap_drop(theirs);
             return;
         };
-        let cell =
-            match cell_spawn_with_quota(bootstrap(3), &[theirs, data.into_raw(), cfg], SSH_QUOTA) {
-                Ok(c) => c,
-                Err(_) => {
-                    // Las capacidades que no se movieron se sueltan al terminar
-                    // la consola; acá no quedan referencias a ellas.
-                    self.out("ssh: no pude arrancar la cell ssh\n".as_bytes());
-                    return;
-                }
-            };
-        self.relay(relay, cell);
+        let Ok((hk_theirs, hk_mine)) = channel_create_for(hostkey::ID) else {
+            let _ = cap_drop(cfg);
+            let _ = cap_drop(theirs);
+            self.out("ssh: sin memoria\n".as_bytes());
+            return;
+        };
+        let Ok(hk) = Hostkey::open(Sys, hk_mine) else {
+            let _ = cap_drop(cfg);
+            let _ = cap_drop(theirs);
+            let _ = cap_drop(hk_theirs);
+            return;
+        };
+        let caps = [theirs, data.into_raw(), cfg, hk_theirs];
+        let cell = match cell_spawn_with_quota(bootstrap(3), &caps, SSH_QUOTA) {
+            Ok(c) => c,
+            Err(_) => {
+                // Las capacidades que no se movieron se sueltan al terminar
+                // la consola; acá no quedan referencias a ellas.
+                self.out("ssh: no pude arrancar la cell ssh\n".as_bytes());
+                return;
+            }
+        };
+        self.relay(relay, hk, cell, &Target { host, port });
         let _ = cap_drop(cell);
+    }
+
+    /// La cell `ssh` pregunta por la clave del servidor (`KnownHosts.check`
+    /// en `verification/lean`): conocida, sigue; cambiada, avisa y corta
+    /// sin preguntar; desconocida, pregunta acá, en la terminal de la
+    /// consola (la cell no puede contestarse sola), y solo si la persona
+    /// dice que sí la guarda. `None` si se cerró la terminal.
+    fn check_hostkey(&mut self, to: &Target<'_>, kind: &[u8], hash: &[u8; 32]) -> Option<bool> {
+        match self.known.table.classify(to.host, to.port, hash) {
+            Verdict::Known => Some(true),
+            Verdict::Changed(old) => {
+                self.out("\n¡CUIDADO! cambió la clave de ".as_bytes());
+                self.out_target(to);
+                self.out(".\n  guardada: ".as_bytes());
+                self.out(&fingerprint::format(&old));
+                self.out("\n  ahora:    ".as_bytes());
+                self.out(&fingerprint::format(hash));
+                self.out(
+                    "\nPuede haber alguien en el medio: no me conecto.\n\
+                     Si el cambio es legítimo (se reinstaló el servidor), \
+                     \"olvidar\" la clave vieja y volver a conectarse:\n  olvidar "
+                        .as_bytes(),
+                );
+                self.out(to.host);
+                if to.port != 22 {
+                    self.out(b" ");
+                    self.out_num(to.port as u64);
+                }
+                self.out(b"\n");
+                Some(false)
+            }
+            Verdict::Unknown => {
+                self.out(b"\n");
+                self.out_target(to);
+                self.out(" no está en las claves conocidas.\nclave del servidor (".as_bytes());
+                self.out_clean(kind);
+                self.out(b"):\n  ");
+                self.out(&fingerprint::format(hash));
+                self.out("\n¿es la que esperás? (s/n) ".as_bytes());
+                let yes = self.yes_no()?;
+                if yes {
+                    let (_, saved) = self
+                        .known
+                        .update(|t| t.insert(to.host, to.port, hash).is_ok());
+                    if !saved {
+                        self.out(
+                            "(no se pudo guardar en el almacén: vale hasta que se apague)\n"
+                                .as_bytes(),
+                        );
+                    }
+                }
+                Some(yes)
+            }
+        }
+    }
+
+    /// Lee `s` o `n` del teclado de la consola (lo demás se ignora).
+    fn yes_no(&mut self) -> Option<bool> {
+        loop {
+            let t = self.term.take()?;
+            match t.recv() {
+                Ok(terminal::client::recv::Open::Keys(t, k)) => {
+                    self.term = Some(t);
+                    for &b in k.data.as_slice() {
+                        let yes = match b {
+                            b's' | b'S' => true,
+                            b'n' | b'N' => false,
+                            _ => continue,
+                        };
+                        self.out(&[b, b'\n']);
+                        return Some(yes);
+                    }
+                }
+                Err(RecvError::WouldBlock(t)) | Err(RecvError::Violation { chan: t, .. }) => {
+                    self.term = Some(t)
+                }
+                Err(RecvError::Failed(_)) => return None,
+            }
+        }
+    }
+
+    /// `máquina (puerto n)`.
+    fn out_target(&mut self, to: &Target<'_>) {
+        self.out(to.host);
+        self.out(" (puerto ".as_bytes());
+        self.out_num(to.port as u64);
+        self.out(b")");
+    }
+
+    /// Texto que mandó la cell `ssh`: solo ASCII visible.
+    fn out_clean(&mut self, s: &[u8]) {
+        for &b in s {
+            self.out(&[if b.is_ascii_graphic() { b } else { b'?' }]);
+        }
+    }
+
+    /// Dónde quedan las claves, si no es el almacén.
+    fn out_place(&mut self) {
+        match self.known.place() {
+            known::Where::Store => {}
+            known::Where::Memory => {
+                self.out("(no hay almacén: valen hasta que se apague)\n".as_bytes());
+            }
+            known::Where::Broken => {
+                self.out(
+                    "(no pude usar el almacén: las de ahora valen hasta que se apague)\n"
+                        .as_bytes(),
+                );
+            }
+        }
+    }
+
+    /// `claves`: las claves conocidas.
+    fn claves(&mut self) {
+        self.known.load();
+        if self.known.table.is_empty() {
+            self.out("no hay claves conocidas\n".as_bytes());
+        }
+        for i in 0..self.known.table.len() {
+            let e = self.known.table.entries()[i];
+            self.out(e.host());
+            self.out(b" ");
+            self.out_num(e.port() as u64);
+            self.out(b" ");
+            self.out(&fingerprint::format(e.hash()));
+            self.out(b"\n");
+        }
+        self.out_place();
+    }
+
+    /// `olvidar <máquina> [puerto]`: saca una clave (para cuando cambió a
+    /// propósito).
+    fn olvidar(&mut self, arg: &[u8]) {
+        let mut words = arg.split(|&c| c == b' ').filter(|w| !w.is_empty());
+        let host = words.next().unwrap_or(&[]);
+        let port = match words.next() {
+            None => Some(22),
+            Some(p) => parse_port(p),
+        };
+        let (Some(port), None) = (port, words.next()) else {
+            self.out("uso: olvidar <máquina> [puerto]\n".as_bytes());
+            return;
+        };
+        if !known_hosts::valid_host(host) {
+            self.out("uso: olvidar <máquina> [puerto]\n".as_bytes());
+            return;
+        }
+        let to = Target { host, port };
+        let (removed, saved) = self.known.update(|t| t.remove(host, port));
+        if removed {
+            self.out("olvidé la clave de ".as_bytes());
+        } else {
+            self.out("no tenía la clave de ".as_bytes());
+        }
+        self.out_target(&to);
+        self.out(b"\n");
+        if !saved {
+            self.out_place();
+        }
     }
 
     /// Hace de kernel para la cell `ssh`: le manda el teclado sin esperar
     /// (si su cola está llena, las teclas se pierden, como con el kernel) y
-    /// escribe lo que ella escribe, hasta que termine.
-    fn relay(&mut self, relay: Relay, cell: CapHandle) {
+    /// escribe lo que ella escribe, hasta que termine. Cuando pregunta por
+    /// la clave del servidor, contesta (`check_hostkey`).
+    fn relay(&mut self, relay: Relay, hk: Hostkey, cell: CapHandle, to: &Target<'_>) {
         let mut relay = Some(relay);
+        let mut hk = Some(hk);
         loop {
             // Si terminó antes de leer su cola, lo que escribió ya está ahí.
             let exited = cell_status(cell, NONBLOCK).is_ok_and(|s| s.state != cell_state::RUNNING);
@@ -512,12 +718,40 @@ impl Shell {
             if exited {
                 return;
             }
+            // La pregunta por la clave.
+            if let Some(h) = hk.take() {
+                match h.try_recv() {
+                    Ok(hostkey::server::recv::Ready::Check(h, c)) => {
+                        let mut hash = c.hash;
+                        let answer = self.check_hostkey(to, c.kind.as_slice(), &hash);
+                        hash.fill(0);
+                        hk = match answer {
+                            Some(true) => h.send(hostkey::Accept {}).ok(),
+                            Some(false) => h.send(hostkey::Reject {}).ok(),
+                            None => {
+                                let _ = cell_kill(cell);
+                                return;
+                            }
+                        };
+                        continue;
+                    }
+                    Err(RecvError::WouldBlock(h)) | Err(RecvError::Violation { chan: h, .. }) => {
+                        hk = Some(h)
+                    }
+                    // La cell cerró el canal: no pregunta más.
+                    Err(RecvError::Failed(_)) => {}
+                }
+            }
             let Some(t) = &self.term else { return };
             let mut items = [
                 wait_item(t.handle(), signals::READABLE | signals::PEER_CLOSED),
                 wait_item(cell, signals::CELL_EXITED),
                 match &relay {
                     Some(r) => wait_item(r.handle(), signals::READABLE | signals::PEER_CLOSED),
+                    None => wait_item(cell, signals::CELL_EXITED),
+                },
+                match &hk {
+                    Some(h) => wait_item(h.handle(), signals::READABLE | signals::PEER_CLOSED),
                     None => wait_item(cell, signals::CELL_EXITED),
                 },
             ];
@@ -603,6 +837,7 @@ fn main() -> i32 {
         len: 0,
         after_cr: false,
         net: Tcp::open(Sys, bootstrap(2)).ok(),
+        known: known::Known::new(),
     };
     if !sh.out(b"\nconsola de nsos; \"ayuda\" lista los comandos\n") || !sh.out(PROMPT) {
         return 2;

@@ -28,3 +28,10 @@ debug = true
 [profile.release.package.cell-ssh]
 debug = false
 strip = "debuginfo"
+
+# Lo mismo con la cell `consola`, que usa la tabla de `known_hosts` de
+# `nsos-ssh`: con la información de depuración pesaba 6 MiB y dejaba sin
+# memoria a las cells de arranque en el arranque UEFI.
+[profile.release.package.cell-consola]
+debug = false
+strip = "debuginfo"

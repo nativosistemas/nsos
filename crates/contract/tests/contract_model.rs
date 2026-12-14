@@ -10,8 +10,8 @@
 //!   demostró `echo_check` y `note_check`.
 
 use nsos_contract::protocols::{
-    block, console, counter, echo, eth, handover, net, note, restore, store_obj, store_root,
-    store_share, tcp, tcp_data, terminal,
+    block, console, counter, echo, eth, handover, hostkey, net, note, restore, store_obj,
+    store_root, store_share, tcp, tcp_data, terminal,
 };
 use nsos_contract::Msg;
 use nsos_contract::{check, stream_check, CheckError, Dir, Transition};
@@ -99,6 +99,7 @@ fn protocol_tables_are_the_model_ones() {
         ("eth", eth::START, eth::TRANSITIONS),
         ("tcp", tcp::START, tcp::TRANSITIONS),
         ("tcp_data", tcp_data::START, tcp_data::TRANSITIONS),
+        ("hostkey", hostkey::START, hostkey::TRANSITIONS),
         ("console", console::START, console::TRANSITIONS),
         ("block", block::START, block::TRANSITIONS),
         ("net", net::START, net::TRANSITIONS),
@@ -116,6 +117,7 @@ fn protocol_tables_are_the_model_ones() {
     assert_eq!(store_obj::BOUND, 1);
     assert_eq!(console::BOUND, 1);
     assert_eq!(block::BOUND, 1);
+    assert_eq!(hostkey::BOUND, 1);
     // `net` es un flujo: `check` lo rechaza (estado mixto) y
     // `stream_check` lo acepta (`Contract.net_is_stream`).
     assert_eq!(check(net::TRANSITIONS), Err(CheckError::Mixed));

@@ -38,8 +38,9 @@ de lo ya hecho está en el [historial](historial.md).
    [`raspberry-pi.md`](raspberry-pi.md)) y, después, el PCIe de la Pi (USB) y
    la Ethernet (GENET). La Pi 5 después.
 2. Red: SSH desde la consola ([ssh.md](ssh.md)), DHCP y DNS
-   ([red.md](red.md)) ya andan. Sigue guardar las claves de los servidores
-   (`known_hosts`) en el almacén.
+   ([red.md](red.md)) y las claves de los servidores (`known_hosts`, en el
+   almacén) ya andan. Sigue lo que queda abierto en el punto 18 del
+   [modelo de amenazas](amenazas.md).
 3. SMP: el kernel corre en un núcleo a la vez (un lock grande, ver
    [historial](historial.md)). Sigue: locks más finos donde el lock grande
    se note, avisos entre núcleos (IPI) para que un hilo despertado no
