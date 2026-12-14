@@ -819,3 +819,22 @@ Segunda mitad del hito "Handoff y SMP" de la [hoja de ruta](hoja-de-ruta.md).
   2 de 2 núcleos en marcha`, ktest suma `smp: los hilos corren también en
   otros núcleos` y exige que las cells hayan corrido en más de un núcleo; el
   caso `sin-azar` corre con `nosmp`.
+
+## Configuración de red fija y comando `red` (hecho)
+
+* La línea de comandos del kernel acepta `ip=a.b.c.d/n[,puerta]` (sin
+  DHCP) y `dns=a.b.c.d` (ese servidor aunque DHCP dé otro). El kernel la
+  pasa a `red` en el formato de `nsos_abi::netcfg` (14 bytes, una sola
+  codificación por configuración), que reemplaza a los 13 bytes en cero de
+  antes. Un valor mal escrito se avisa y no se usa.
+* Modelo primero: el contrato `tcp` suma `Info` → `Config` (estado
+  `Asking`, cota 1). La mutación `tcpInfoWhileConnecting` (pedir `Info`
+  con un `Connect` en vuelo) hace fallar el control, también en Rust; y
+  `tcp_check` falla si `Config` vuelve a `Asking` o va a `Resolving`.
+* Kani: cuatro pruebas de `netcfg` (ida y vuelta, una sola codificación,
+  texto de las direcciones). Tres mutaciones las hacen fallar.
+* Consola: `red` muestra la dirección, la puerta de enlace y el servidor
+  de nombres, y si vino cada uno por DHCP o es fijo.
+* `tools/dns-test.py` (en `make smoke` y `make smoke-arm`): DHCP con
+  `dns=`, y `ip=` sin DHCP ni servidor de nombres. Tres mutaciones en el
+  kernel y en `red` la hacen fallar. Ver [red.md](red.md).

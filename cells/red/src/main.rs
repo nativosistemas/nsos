@@ -5,10 +5,13 @@
 //! 1. Canal con `virtnet` (cliente del flujo `eth`: tramas Ethernet crudas).
 //! 2. Canal con su cliente (servidor del contrato `tcp`): pedidos de
 //!    conexión y de nombres (DNS), de a uno.
-//! 3. `Memory` de solo lectura con la configuración: dirección IPv4 (4
-//!    bytes), largo del prefijo (1), puerta de enlace (4) y servidor DNS
-//!    (4). Con la dirección en `0.0.0.0`, la pide por DHCP (y lo demás
-//!    también sale de ahí).
+//! 3. `Memory` de solo lectura con la configuración (`nsos_abi::netcfg`):
+//!    la dirección, el prefijo y la puerta de enlace fijos (`ip=` en la
+//!    línea del kernel) y el servidor DNS fijo (`dns=`). Sin dirección fija
+//!    la pide por DHCP; sin servidor fijo usa el que dé DHCP.
+//!
+//! `Info` contesta enseguida con la configuración en uso y de dónde salió
+//! cada dato (`tcp_source`).
 //!
 //! Mientras no hay dirección (DHCP no contestó todavía), los pedidos
 //! esperan; si sigue sin haber cuando vence su plazo, se rechazan con
@@ -33,8 +36,9 @@
 use nsos_link::frag;
 use nsos_rt::abi::cap::signals;
 use nsos_rt::abi::msg::MAX_DATA;
+use nsos_rt::abi::netcfg::{self, NetConfig};
 use nsos_rt::abi::{Error, Rights};
-use nsos_rt::contract::protocols::{eth, tcp, tcp_data};
+use nsos_rt::contract::protocols::{eth, tcp, tcp_data, tcp_source};
 use nsos_rt::contract::{Bytes, Chan, RecvError, TrySendError};
 use nsos_rt::{bootstrap, clock_ns, mem_map, println, random_u64, wait, wait_item, Sys};
 use nsos_tcpip::{
@@ -125,17 +129,22 @@ fn main() -> i32 {
         println!("red: sin configuración");
         return 1;
     };
-    let b = |i| cfg.read_u8(i);
-    let fixed = Ipv4Config {
-        addr: [b(0), b(1), b(2), b(3)],
-        prefix: b(4),
-        gateway: [b(5), b(6), b(7), b(8)],
-        dns: [b(9), b(10), b(11), b(12)],
+    let mut raw = [0u8; netcfg::SIZE];
+    for (i, x) in raw.iter_mut().enumerate() {
+        *x = cfg.read_u8(i);
+    }
+    let Some(config) = NetConfig::decode(&raw) else {
+        println!("red: la configuración no es válida");
+        return 1;
     };
-    let setup = if fixed.addr == [0; 4] {
-        Setup::Dhcp
-    } else {
-        Setup::Static(fixed)
+    let setup = match config.fixed {
+        Some(f) => Setup::Static(Ipv4Config {
+            addr: f.addr,
+            prefix: f.prefix,
+            gateway: f.gateway.unwrap_or([0; 4]),
+            dns: config.dns.unwrap_or([0; 4]),
+        }),
+        None => Setup::Dhcp,
     };
     // Lo primero que manda el driver es la MAC.
     let (eth, mac) = match eth.recv() {
@@ -165,14 +174,17 @@ fn main() -> i32 {
     let mut net = Net::new(mac, setup, seed, &mut storage, buffers, now_ms());
     match net.ipv4() {
         Some(c) => println!(
-            "red: lista en {}/{} (MTU {} bytes)",
+            "red: lista en {}/{} (fija; MTU {} bytes)",
             Ip(c.addr),
             c.prefix,
             MTU
         ),
         None => println!("red: pido la dirección por DHCP (MTU {} bytes)", MTU),
     }
-    match run(&mut net, eth, ctrl) {
+    if let Some(d) = config.dns {
+        println!("red: servidor de nombres {} (fijo)", Ip(d));
+    }
+    match run(&mut net, &config, eth, ctrl) {
         Ok(()) => 0,
         Err(e) => {
             println!("red: {:?}", e);
@@ -181,7 +193,12 @@ fn main() -> i32 {
     }
 }
 
-fn run(net: &mut Net, eth: Eth, ctrl: Chan<Sys, tcp::server::Ready>) -> Result<(), Error> {
+fn run(
+    net: &mut Net,
+    config: &NetConfig,
+    eth: Eth,
+    ctrl: Chan<Sys, tcp::server::Ready>,
+) -> Result<(), Error> {
     let mut eth = Some(eth);
     let mut ctrl = Ctrl::Ready(ctrl);
     let mut slots: [Option<Slot>; CONNS] = Default::default();
@@ -217,7 +234,7 @@ fn run(net: &mut Net, eth: Eth, ctrl: Chan<Sys, tcp::server::Ready>) -> Result<(
         }
 
         // 2. Pedidos de conexión y de nombres.
-        ctrl = step(net, ctrl, &mut slots)?;
+        ctrl = step(net, config, ctrl, &mut slots)?;
 
         // 3. Las conexiones.
         for slot in slots.iter_mut() {
@@ -304,7 +321,12 @@ fn show(cfg: Option<Ipv4Config>) {
 
 /// Atiende el canal de pedidos: toma uno nuevo o avanza el que está en
 /// curso. Nunca espera.
-fn step(net: &mut Net, ctrl: Ctrl, slots: &mut [Option<Slot>; CONNS]) -> Result<Ctrl, Error> {
+fn step(
+    net: &mut Net,
+    config: &NetConfig,
+    ctrl: Ctrl,
+    slots: &mut [Option<Slot>; CONNS],
+) -> Result<Ctrl, Error> {
     Ok(match ctrl {
         Ctrl::Ready(c) => match c.try_recv() {
             Ok(tcp::server::recv::Ready::Connect(c, m)) => {
@@ -323,12 +345,15 @@ fn step(net: &mut Net, ctrl: Ctrl, slots: &mut [Option<Slot>; CONNS]) -> Result<
                 let req = ResolveReq {
                     name,
                     len: n.len(),
-                    server: Some(m.server).filter(|s| *s != [0; 4]),
+                    // Sin servidor en el pedido: el fijo (`dns=`), si hay;
+                    // si no, el de la configuración en uso.
+                    server: Some(m.server).filter(|s| *s != [0; 4]).or(config.dns),
                     started: false,
                     t0: now_ms(),
                 };
                 resolving(net, c, req)?
             }
+            Ok(tcp::server::recv::Ready::Info(c, _)) => Ctrl::Ready(c.send(info(net, config))?),
             Err(RecvError::Violation { chan, .. }) => Ctrl::Ready(chan),
             Err(RecvError::WouldBlock(c)) => Ctrl::Ready(c),
             Err(RecvError::Failed(_)) => Ctrl::Gone,
@@ -337,6 +362,33 @@ fn step(net: &mut Net, ctrl: Ctrl, slots: &mut [Option<Slot>; CONNS]) -> Result<
         Ctrl::Resolving(c, req) => resolving(net, c, req)?,
         Ctrl::Gone => Ctrl::Gone,
     })
+}
+
+/// La configuración en uso y de dónde salió cada dato (contesta `Info`).
+fn info(net: &Net, config: &NetConfig) -> tcp::Config {
+    let cur = net.ipv4();
+    let from = if config.fixed.is_some() {
+        tcp_source::FIXED
+    } else {
+        tcp_source::DHCP
+    };
+    let (dns, dns_source) = match (config.dns, cur.map(|c| c.dns)) {
+        (Some(d), _) => (d, tcp_source::FIXED),
+        (None, Some(d)) if d != [0; 4] => (d, from),
+        _ => ([0; 4], tcp_source::NONE),
+    };
+    tcp::Config {
+        addr: cur.map_or([0; 4], |c| c.addr),
+        prefix: cur.map_or(0, |c| c.prefix),
+        gateway: cur.map_or([0; 4], |c| c.gateway),
+        dns,
+        source: if cur.is_some() {
+            from
+        } else {
+            tcp_source::NONE
+        },
+        dns_source,
+    }
 }
 
 /// Un pedido de conexión: espera la dirección, conecta y contesta.

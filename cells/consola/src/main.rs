@@ -14,7 +14,7 @@
 //! arranca el comando `ssh` (ver `docs/ssh.md`).
 //!
 //! Edición mínima: letras ASCII, borrar (`DEL` o `BS`) y Enter (`CR` o `LF`).
-//! Comandos: `ayuda`, `eco <texto>`, `tiempo`, `dns <nombre> [servidor]`,
+//! Comandos: `ayuda`, `eco <texto>`, `tiempo`, `red`, `dns <nombre> [servidor]`,
 //! `tcp <máquina> <puerto> <texto>`, `ssh usuario@máquina [puerto]`,
 //! `limpiar`, `salir`. La máquina va en números (`10.0.2.2`) o por nombre
 //! (`nsos.ar`, que se resuelve por DNS).
@@ -26,7 +26,7 @@
 use nsos_rt::abi::cap::{signals, CapHandle};
 use nsos_rt::abi::syscall::{cell_state, flags::NONBLOCK, WAIT_FOREVER};
 use nsos_rt::abi::Rights;
-use nsos_rt::contract::protocols::{tcp, tcp_data, terminal};
+use nsos_rt::contract::protocols::{tcp, tcp_data, tcp_source, terminal};
 use nsos_rt::contract::{Bytes, Chan, RecvError, TrySendError};
 use nsos_rt::{
     bootstrap, cap_drop, cap_dup, cell_kill, cell_spawn_with_quota, cell_status,
@@ -133,6 +133,7 @@ impl Shell {
                 self.out(
                     "comandos:\n  ayuda          esta lista\n  eco <texto>    repite el texto\n  \
                      tiempo         hace cuánto arrancó nsos\n  \
+                     red            la configuración de red\n  \
                      dns <nombre> [servidor]  la dirección de un nombre\n  \
                      tcp <máquina> <puerto> <texto>  manda el texto por TCP y muestra la respuesta\n  \
                      ssh <usuario>@<máquina> [puerto]  se conecta por SSH (~. corta)\n  \
@@ -158,6 +159,7 @@ impl Shell {
                 ]);
                 self.out(b" s\n");
             }
+            b"red" => self.red(),
             b"dns" => self.dns(arg),
             b"tcp" => self.tcp(arg),
             b"ssh" => self.ssh(arg),
@@ -244,6 +246,56 @@ impl Shell {
                 self.out(b".");
             }
             self.out_num(b as u64);
+        }
+    }
+
+    /// `red`: la configuración que usa `red` y de dónde salió.
+    fn red(&mut self) {
+        let Some(net) = self.net.take() else {
+            self.out("no hay red\n".as_bytes());
+            return;
+        };
+        let reply = match net.send(tcp::Info {}) {
+            Ok(c) => c.recv(),
+            Err(_) => {
+                self.out("la red se fue\n".as_bytes());
+                return;
+            }
+        };
+        let (c, m) = match reply {
+            Ok(tcp::client::recv::Asking::Config(c, m)) => (c, m),
+            Err(_) => {
+                self.out("la red se fue\n".as_bytes());
+                return;
+            }
+        };
+        self.net = Some(c);
+        let from = |s: u8| match s {
+            tcp_source::FIXED => " (fija)\n",
+            _ => " (DHCP)\n",
+        };
+        if m.source == tcp_source::NONE {
+            self.out("dirección: todavía ninguna (esperando DHCP)\n".as_bytes());
+        } else {
+            self.out("dirección: ".as_bytes());
+            self.out_ip(m.addr);
+            self.out(b"/");
+            self.out_num(m.prefix as u64);
+            self.out(from(m.source).as_bytes());
+            self.out("puerta de enlace: ".as_bytes());
+            if m.gateway == [0; 4] {
+                self.out("ninguna\n".as_bytes());
+            } else {
+                self.out_ip(m.gateway);
+                self.out(b"\n");
+            }
+        }
+        if m.dns_source == tcp_source::NONE {
+            self.out("servidor de nombres: ninguno\n".as_bytes());
+        } else {
+            self.out("servidor de nombres: ".as_bytes());
+            self.out_ip(m.dns);
+            self.out(from(m.dns_source).as_bytes());
         }
     }
 

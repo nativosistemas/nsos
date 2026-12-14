@@ -474,8 +474,8 @@ contract! {
 }
 
 contract! {
-    /// Un cliente ↔ la cell `red`: pedir conexiones TCP y resolver nombres
-    /// por DNS, de a un pedido (`Contract.tcp`). Cada conexión es un canal
+    /// Un cliente ↔ la cell `red`: pedir conexiones TCP, resolver nombres
+    /// por DNS y preguntar la configuración, de a un pedido (`Contract.tcp`). Cada conexión es un canal
     /// `tcp_data` aparte, que llega en `Connected`.
     pub contract tcp {
         messages {
@@ -518,12 +518,42 @@ contract! {
                 /// dirección todavía).
                 code: u32,
             },
+            /// Pedir la configuración de red que tiene `red`.
+            Info(7) {},
+            /// La configuración de red.
+            Config(8) {
+                /// Dirección IPv4 (ceros si todavía no hay).
+                addr: [u8; 4],
+                /// Largo del prefijo.
+                prefix: u8,
+                /// Puerta de enlace (ceros si no hay).
+                gateway: [u8; 4],
+                /// Servidor de nombres (ceros si no hay).
+                dns: [u8; 4],
+                /// De dónde salió la dirección: `NONE`, `DHCP`
+                /// o `FIXED` de [`tcp_source`].
+                source: u8,
+                /// De dónde salió el servidor de nombres (los mismos
+                /// valores).
+                dns_source: u8,
+            },
         }
         start Ready;
-        client Ready { Connect => Connecting, Resolve => Resolving }
+        client Ready { Connect => Connecting, Resolve => Resolving, Info => Asking }
         server Connecting { Connected => Ready, Refused => Ready }
         server Resolving { Resolved => Ready, Unresolved => Ready }
+        server Asking { Config => Ready }
     }
+}
+
+/// De dónde salió un dato de [`tcp::Config`].
+pub mod tcp_source {
+    /// Todavía no hay (por ejemplo, esperando DHCP).
+    pub const NONE: u8 = 0;
+    /// Del servidor DHCP.
+    pub const DHCP: u8 = 1;
+    /// Fijo, de la línea de comandos del kernel (`ip=`, `dns=`).
+    pub const FIXED: u8 = 2;
 }
 
 contract! {

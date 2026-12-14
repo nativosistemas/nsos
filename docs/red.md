@@ -11,6 +11,10 @@ eco: hola
 (conexión cerrada)
 nsos> dns nsos.prueba 10.0.2.2
 nsos.prueba: 10.0.2.2
+nsos> red
+dirección: 10.0.2.15/24 (DHCP)
+puerta de enlace: 10.0.2.2
+servidor de nombres: 10.0.2.3 (DHCP)
 ```
 
 ## Las piezas
@@ -43,18 +47,33 @@ sentidos): una punta tiene que mandar sin esperar (`Contract.stream_unbounded`).
 ## Configuración
 
 El kernel le da a `red` un objeto de memoria de solo lectura con la
-dirección (4 bytes), el largo del prefijo (1), la puerta de enlace (4) y el
-servidor DNS (4). Hoy va todo en cero, y con la dirección en `0.0.0.0`
-`red` lo pide por **DHCP** (el cliente de smoltcp). En la red de usuario de
-QEMU recibe 10.0.2.15/24, con la puerta de enlace en 10.0.2.2 (el host) y
-el DNS en 10.0.2.3:
+configuración (`nsos_abi::netcfg`, 14 bytes). Sale de la línea de comandos
+del kernel:
+
+| Argumento | Qué fija |
+|---|---|
+| `ip=a.b.c.d/n` o `ip=a.b.c.d/n,g.g.g.g` | dirección, prefijo y puerta de enlace; sin DHCP |
+| `dns=a.b.c.d` | el servidor DNS, en vez del que da DHCP |
+
+Un valor mal escrito (`ip=10.0.2.15/33`, `dns=01.2.3.4`) se avisa en la
+consola y no se usa. Los números van sin ceros a la izquierda. El formato
+tiene banderas para cada dato y los campos sin usar en cero, así que cada
+configuración tiene una sola codificación: `red` rechaza cualquier otra
+(ver la tabla de Kani en [kani.md](../verification/kani.md)).
+
+Sin `ip=`, `red` pide la dirección por **DHCP** (el cliente de smoltcp). En
+la red de usuario de QEMU recibe 10.0.2.15/24, con la puerta de enlace en
+10.0.2.2 (el host) y el DNS en 10.0.2.3:
 
 ```
 [red] red: pido la dirección por DHCP (MTU 1514 bytes)
 [red] red: DHCP: 10.0.2.15/24, puerta de enlace 10.0.2.2, DNS 10.0.2.3
 ```
 
-Con una dirección distinta de cero, la configuración es fija y no hay DHCP.
+Con `ip=`, la configuración es fija y no hay DHCP. Con `dns=`, ese
+servidor se usa aunque DHCP dé otro. El comando `red` de la consola muestra
+la configuración en uso y de dónde salió cada dato (pide `Info` y `red`
+contesta `Config` enseguida).
 Mientras no hay dirección, los pedidos de los clientes esperan; si sigue
 sin haber cuando vence su plazo (10 s para conectar, 15 s para un nombre),
 se rechazan con `TimedOut`. Si DHCP pierde la dirección (el préstamo
@@ -69,7 +88,7 @@ tools/run-qemu.sh -netdev user,id=n0 -device virtio-net-pci,netdev=n0,romfile=
 ## Nombres (DNS)
 
 `Resolve` lleva un nombre y, opcionalmente, el servidor al que preguntar
-(`0.0.0.0` es el de la configuración). `red` pregunta por un registro A
+(`0.0.0.0` es el fijo de `dns=` o, si no hay, el que dio DHCP). `red` pregunta por un registro A
 (IPv4) con el cliente DNS de smoltcp, de a un nombre: el contrato no deja
 mandar otro pedido hasta que llega la respuesta. Contesta `Resolved` con la
 dirección o `Unresolved` con un código: `0` si el servidor no conoce el
@@ -136,3 +155,15 @@ semilla era siempre cero.
   Escuchar en el puerto 53 pide root o `sudo sysctl -w
   net.ipv4.ip_unprivileged_port_start=53` (la CI lo hace); sin eso, esa
   parte se saltea con un aviso.
+* Kani: `netcfg::encode_decode_any` (toda configuración vuelve igual),
+  `netcfg::decode_any` (lo que se acepta tiene una sola codificación y
+  prefijo de hasta 32), `netcfg::ipv4_text_any` y `netcfg::parse_ipv4_any`
+  (una dirección escrita y leída es la misma; el texto aceptado tiene una
+  sola forma).
+* `tools/dns-test.py` (en `make smoke` y `make smoke-arm`; pide el puerto 53
+  como el anterior): dos arranques en la red 10.0.5.0/24. Con `dns=` y
+  DHCP, `red` muestra 10.0.5.20/24 (DHCP) y el servidor fijo, y los nombres
+  se preguntan a ese y no al de DHCP. Con `ip=10.0.5.30/24,10.0.5.2`,
+  `red` muestra la dirección fija, no se pide DHCP y no hay servidor de
+  nombres. Mutaciones que la hacen fallar: el kernel ignora `dns=`; `red`
+  ignora `ip=`; `red` ignora el servidor fijo.

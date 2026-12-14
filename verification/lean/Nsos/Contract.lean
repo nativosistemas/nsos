@@ -702,15 +702,17 @@ def eth : Contract := ⟨0, [⟨0, .ab, 1, 0⟩, ⟨0, .ba, 2, 0⟩, ⟨0, .ba, 
 theorem eth_is_stream : streamB eth = true ∧ check eth = none := by decide
 
 /-- `tcp` (un cliente ↔ `red`): pedir conexiones y resolver nombres.
-Estados: `Ready` 0, `Connecting` 1, `Resolving` 2. `Connect` 1 (dirección
+Estados: `Ready` 0, `Connecting` 1, `Resolving` 2, `Asking` 3. `Connect` 1 (dirección
 y puerto) lleva a `Connecting`; `red` contesta `Connected` 2 (con el
 extremo del cliente de un canal `tcp_data`) o `Refused` 3, y se vuelve a
 `Ready`. `Resolve` 4 (un nombre, por DNS) lleva a `Resolving`; `red`
 contesta `Resolved` 5 (la dirección) o `Unresolved` 6, y se vuelve a
-`Ready`: un pedido por vez, de la clase que sea, cota 1. -/
+`Ready`. `Info` 7 (qué configuración tiene `red`) lleva a `Asking` 3;
+`red` contesta `Config` 8 y se vuelve a `Ready`: un pedido por vez, de la
+clase que sea, cota 1. -/
 def tcp : Contract :=
   ⟨0, [⟨0, .ab, 1, 1⟩, ⟨0, .ab, 4, 2⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩,
-       ⟨2, .ba, 5, 0⟩, ⟨2, .ba, 6, 0⟩]⟩
+       ⟨2, .ba, 5, 0⟩, ⟨2, .ba, 6, 0⟩, ⟨0, .ab, 7, 3⟩, ⟨3, .ba, 8, 0⟩]⟩
 
 theorem tcp_check : check tcp = some 1 := by decide
 
@@ -728,6 +730,14 @@ def tcpResolveNondet : Contract :=
        ⟨2, .ba, 5, 0⟩, ⟨2, .ba, 5, 1⟩]⟩
 
 theorem tcpResolveNondet_breaks : check tcpResolveNondet = none := by decide
+
+/-- Mutación: si `Info` se pudiera pedir mientras `red` todavía no
+contestó un `Connect`, habría dos pedidos en vuelo y el contrato no tendría cota. -/
+def tcpInfoWhileConnecting : Contract :=
+  ⟨0, [⟨0, .ab, 1, 1⟩, ⟨0, .ab, 4, 2⟩, ⟨1, .ba, 2, 0⟩, ⟨1, .ba, 3, 0⟩,
+       ⟨2, .ba, 5, 0⟩, ⟨2, .ba, 6, 0⟩, ⟨1, .ab, 7, 3⟩, ⟨3, .ba, 8, 1⟩]⟩
+
+theorem tcpInfoWhileConnecting_breaks : check tcpInfoWhileConnecting = none := by decide
 
 /-- `tcp_data` (el cliente ↔ `red`, una conexión): un flujo. `Send` 1 (bytes
 para mandar), `Recv` 2 (bytes que llegaron). `red` manda sin esperar: si
