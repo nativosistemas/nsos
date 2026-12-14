@@ -28,7 +28,7 @@ const TESTS: &[Test] = &[
     ),
     ("excepciones: un breakpoint vuelve", breakpoint),
     ("timer: llegan ticks", timer_ticks),
-    ("scheduler: apropiación entre 3 hilos", preemption),
+    ("scheduler: apropiación entre 4 hilos", preemption_reps),
     ("scheduler: yield alterna hilos", yield_alternates),
     ("scheduler: 50 hilos terminan y se liberan", many_threads),
     (
@@ -443,108 +443,66 @@ fn timer_ticks() -> Result<(), &'static str> {
     check(time::ticks() >= t0 + 3, "no avanzan los ticks")
 }
 
-fn preemption() -> Result<(), &'static str> {
-    // TEMPORAL (medición en la CI): repetir la prueba y ver la cola de la
-    // distribución.
-    let mut worst = 0u64;
-    let mut fails = 0u64;
-    for rep in 0..(if cfg!(target_arch = "x86_64") {
-        300u64
-    } else {
-        40
-    }) {
-        // TEMPORAL: la consola escribiendo durante la prueba, como al
-        // principio del arranque (los dos fallos vistos fueron ahí).
-        kprintln!("{}", ".".repeat(1500));
-        let (r, took) = preemption_once(rep);
-        worst = worst.max(took);
-        if r.is_err() {
+/// TEMPORAL: prueba negativa, 30 veces.
+fn preemption_reps() -> Result<(), &'static str> {
+    let mut fails = 0;
+    for _ in 0..30 {
+        if preemption().is_err() {
             fails += 1;
         }
     }
-    kprint!("(peor {} ticks, {} fallos) ", worst, fails);
-    check(fails == 0, "no hubo apropiación")
+    kprintln!("\n  ({} fallos de 30)", fails);
+    check(fails == 0, "algún hilo no corrió")
 }
 
-fn preemption_once(rep: u64) -> (Result<(), &'static str>, u64) {
-    // Tres hilos que nunca ceden la CPU: si los tres avanzan y se alternan,
-    // el timer los está apropiando. Corren hasta ver `TARGET` alternancias
-    // (con un plazo de 5 s), no una cantidad fija de ticks: si el host frena
-    // a QEMU, los ticks atrasados llegan juntos y los hilos casi no corren
-    // entre uno y otro, y con un plazo de 15 ticks la prueba fallaba a veces
-    // sin que el scheduler anduviera mal.
-    const TARGET: u64 = 6;
-    let counters: Arc<[AtomicU64; 3]> = Arc::new(Default::default());
-    // Tick y núcleo de la primera vuelta de cada hilo (TEMPORAL).
-    let first: Arc<[AtomicU64; 6]> = Arc::new(Default::default());
+fn preemption() -> Result<(), &'static str> {
+    // Cuatro hilos que nunca ceden la CPU: si los cuatro avanzan y se
+    // alternan, el timer los está apropiando. Corren hasta ver `TARGET`
+    // alternancias (con un plazo de 5 s), no una cantidad fija de ticks: si
+    // el host frena a QEMU, los ticks atrasados llegan juntos y los hilos casi
+    // no corren entre uno y otro, y con un plazo de 15 ticks la prueba fallaba
+    // a veces sin que el scheduler anduviera mal.
+    //
+    // Cuatro y no tres: con dos núcleos, el núcleo que esperaba el lock grande
+    // perdía el turno de su hilo, y con cuatro hilos del kernel en la ronda
+    // (tres de la prueba y la consola escribiendo) uno no corría nunca. Con
+    // cuatro de la prueba se ve aunque la consola no escriba.
+    const THREADS: usize = 4;
+    const TARGET: u64 = 8;
+    let counters: Arc<[AtomicU64; THREADS]> = Arc::new(Default::default());
     let last = Arc::new(AtomicU64::new(u64::MAX));
     let alternations = Arc::new(AtomicU64::new(0));
-    let t0 = time::ticks();
-    let n0 = time::now_ns();
-    let s0 = sched::switches();
-    let c0: [(u64, u64, u64); 2] = [crate::smp::cpu_stats(0), crate::smp::cpu_stats(1)];
-    let end = t0 + 5 * u64::from(crate::TIMER_HZ);
-    for i in 0..3u64 {
-        let (c, l, a, f) = (
-            counters.clone(),
-            last.clone(),
-            alternations.clone(),
-            first.clone(),
-        );
-        sched::spawn("busy", move || {
-            let ran_all = |c: &[AtomicU64; 3]| c.iter().all(|c| c.load(Ordering::Relaxed) > 0);
-            while time::ticks() < end && (a.load(Ordering::Relaxed) < TARGET || !ran_all(&c)) {
-                if c[i as usize].fetch_add(1, Ordering::Relaxed) == 0 {
-                    f[i as usize].store(time::ticks() + 1, Ordering::Relaxed);
-                    f[3 + i as usize].store(crate::smp::cpu() as u64, Ordering::Relaxed);
+    let end = time::ticks() + 5 * u64::from(crate::TIMER_HZ);
+    // Sin interrupciones mientras los crea: la prueba corre en el hilo *idle*
+    // del núcleo 0, que no vuelve a correr hasta que la cola se vacía; si el
+    // timer lo sacaba a mitad de camino, los primeros hilos giraban hasta el
+    // plazo y el último no llegaba a existir.
+    crate::arch::cpu::without_interrupts(|| {
+        for i in 0..THREADS {
+            let (c, l, a) = (counters.clone(), last.clone(), alternations.clone());
+            sched::spawn("busy", move || {
+                let ran_all =
+                    |c: &[AtomicU64; THREADS]| c.iter().all(|c| c.load(Ordering::Relaxed) > 0);
+                while time::ticks() < end && (a.load(Ordering::Relaxed) < TARGET || !ran_all(&c)) {
+                    c[i].fetch_add(1, Ordering::Relaxed);
+                    if l.swap(i as u64, Ordering::Relaxed) != i as u64 {
+                        a.fetch_add(1, Ordering::Relaxed);
+                    }
+                    core::hint::spin_loop();
                 }
-                if l.swap(i, Ordering::Relaxed) != i {
-                    a.fetch_add(1, Ordering::Relaxed);
-                }
-                // TEMPORAL: si a los 100 ticks falta alguno, mostrar el
-                // scheduler (una vez, el primero que lo note).
-                if time::ticks() > t0 + 100
-                    && !ran_all(&c)
-                    && f[0].fetch_or(1 << 62, Ordering::Relaxed) & (1 << 62) == 0
-                {
-                    crate::sched::debug_dump();
-                }
-                core::hint::spin_loop();
-            }
-        });
-    }
-    sched::wait_all();
-    let took = time::ticks() - t0;
-    let r = check(
-        counters.iter().all(|c| c.load(Ordering::Relaxed) > 0),
-        "algún hilo no corrió",
-    )
-    .and_then(|_| {
-        check(
-            alternations.load(Ordering::Relaxed) >= TARGET,
-            "no hubo apropiación",
-        )
+            });
+        }
     });
-    if r.is_err() || took > 30 {
-        let c1: [(u64, u64, u64); 2] = [crate::smp::cpu_stats(0), crate::smp::cpu_stats(1)];
-        let f = |i: usize| first[i].load(Ordering::Relaxed) & !(1 << 62);
-        kprintln!(
-            "\n  [rep {}] {:?}: {} ticks, {} ms, {} cambios, alternancias {}, vueltas {:?}, primera (tick+1/núcleo) {}/{} {}/{} {}/{}, ticks por núcleo {} {}, espera máx {} {} us",
-            rep,
-            r,
-            took,
-            (time::now_ns() - n0) / 1_000_000,
-            sched::switches() - s0,
-            alternations.load(Ordering::Relaxed),
-            [0, 1, 2].map(|i| counters[i].load(Ordering::Relaxed)),
-            f(0).saturating_sub(t0), f(3), f(1).saturating_sub(t0), f(4), f(2).saturating_sub(t0), f(5),
-            c1[0].0 - c0[0].0,
-            c1[1].0 - c0[1].0,
-            c1[0].2 / 1000,
-            c1[1].2 / 1000,
-        );
+    sched::wait_all();
+    if counters.iter().any(|c| c.load(Ordering::Relaxed) == 0) {
+        let n: [u64; THREADS] = core::array::from_fn(|i| counters[i].load(Ordering::Relaxed));
+        kprintln!("\n  vueltas de cada hilo: {:?}", n);
+        return Err("algún hilo no corrió");
     }
-    (r, took)
+    check(
+        alternations.load(Ordering::Relaxed) >= TARGET,
+        "no hubo apropiación",
+    )
 }
 
 fn yield_alternates() -> Result<(), &'static str> {
@@ -562,12 +520,6 @@ fn yield_alternates() -> Result<(), &'static str> {
     let log = log.lock();
     check(log.len() == 100, "faltan entradas")?;
     let changes = log.windows(2).filter(|w| w[0] != w[1]).count();
-    if changes < 90 {
-        // TEMPORAL: qué pasó.
-        let s: String = log.iter().map(|&b| (b'0' + b) as char).collect();
-        kprintln!("\n  [yield] {} cambios: {}", changes, s);
-        crate::sched::debug_dump();
-    }
     check(changes >= 90, "yield no alterna los hilos")
 }
 

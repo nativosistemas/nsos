@@ -80,7 +80,7 @@ fn handle(f: &mut TrapFrame, raw: *mut TrapFrame) -> *mut TrapFrame {
         v if v == apic::TIMER_VECTOR as u64 => {
             apic::on_tick();
             apic::eoi();
-            sched::tick(raw)
+            sched::schedule(raw)
         }
         v if v == YIELD_VECTOR as u64 => sched::schedule(raw),
         v if (super::ioapic::VECTOR_BASE as u64..super::ioapic::VECTOR_BASE as u64 + 24)
