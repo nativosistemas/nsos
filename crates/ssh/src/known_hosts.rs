@@ -70,8 +70,15 @@ impl Entry {
     }
 
     fn is(&self, host: &[u8], port: u16) -> bool {
-        self.port == port && self.host().eq_ignore_ascii_case(host)
+        self.port == port && same_host(self.host(), host)
     }
+}
+
+/// ¿Es el mismo nombre de máquina, sin distinguir mayúsculas? Byte a byte,
+/// en vez de `<[u8]>::eq_ignore_ascii_case` de `core`: aquella compara de a
+/// bloques y con ella las pruebas de Kani de la tabla no terminaban.
+fn same_host(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 /// Qué es una clave para la tabla.
@@ -394,7 +401,7 @@ mod proofs {
 
     /// Lo que se agregó se encuentra con esa clave.
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(34)]
     fn lookup_insert() {
         let mut t = any_table();
         let mut b = [0u8; 2];
@@ -410,13 +417,13 @@ mod proofs {
     /// Agregar no cambia lo que hay para otra máquina o puerto (ni
     /// fallando).
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(34)]
     fn lookup_insert_other() {
         let mut t = any_table();
         let (mut b1, mut b2) = ([0u8; 2], [0u8; 2]);
         let (h1, h2) = (any_host(&mut b1), any_host(&mut b2));
         let (p1, p2): (u16, u16) = (kani::any(), kani::any());
-        kani::assume(p1 != p2 || !h1.eq_ignore_ascii_case(h2));
+        kani::assume(p1 != p2 || !same_host(h1, h2));
         let before = t.lookup(h2, p2).copied();
         let _ = t.insert(h1, p1, &kani::any());
         assert!(t.lookup(h2, p2).copied() == before);
@@ -424,7 +431,7 @@ mod proofs {
 
     /// Lo que se sacó ya no está.
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(34)]
     fn lookup_remove() {
         let mut t = any_table();
         let mut b = [0u8; 2];
@@ -437,13 +444,13 @@ mod proofs {
 
     /// Sacar no cambia lo que hay para otra máquina o puerto.
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(34)]
     fn lookup_remove_other() {
         let mut t = any_table();
         let (mut b1, mut b2) = ([0u8; 2], [0u8; 2]);
         let (h1, h2) = (any_host(&mut b1), any_host(&mut b2));
         let (p1, p2): (u16, u16) = (kani::any(), kani::any());
-        kani::assume(p1 != p2 || !h1.eq_ignore_ascii_case(h2));
+        kani::assume(p1 != p2 || !same_host(h1, h2));
         let before = t.lookup(h2, p2).copied();
         t.remove(h1, p1);
         assert!(t.lookup(h2, p2).copied() == before);
@@ -452,7 +459,7 @@ mod proofs {
     /// `classify` dice lo mismo que `lookup`: conocida solo con la misma
     /// clave, cambiada (con la vieja) solo con otra.
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(34)]
     fn classify_matches() {
         let t = any_table();
         let mut b = [0u8; 2];
