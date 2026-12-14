@@ -448,7 +448,7 @@ fn preemption() -> Result<(), &'static str> {
     // distribución.
     let mut worst = 0u64;
     let mut fails = 0u64;
-    for rep in 0..40u64 {
+    for rep in 0..100u64 {
         let (r, took) = preemption_once(rep);
         worst = worst.max(took);
         if r.is_err() {
@@ -555,6 +555,12 @@ fn yield_alternates() -> Result<(), &'static str> {
     let log = log.lock();
     check(log.len() == 100, "faltan entradas")?;
     let changes = log.windows(2).filter(|w| w[0] != w[1]).count();
+    if changes < 90 {
+        // TEMPORAL: qué pasó.
+        let s: String = log.iter().map(|&b| (b'0' + b) as char).collect();
+        kprintln!("\n  [yield] {} cambios: {}", changes, s);
+        crate::sched::debug_dump();
+    }
     check(changes >= 90, "yield no alterna los hilos")
 }
 
