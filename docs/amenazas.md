@@ -224,7 +224,14 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    quita CPU a nadie; (c) el kernel supone que el contador de tiempo (TSC o el
    generic timer) está sincronizado entre núcleos, y en una máquina
    donde no lo esté los plazos se miden mal; (d) las interrupciones de
-   dispositivos van todas al núcleo 0. `nosmp` arranca con uno solo.
+   dispositivos se reparten entre núcleos: cada línea va a un solo
+   núcleo, el que menos líneas atendía cuando se le entregó al driver
+   (`nsos_kcore::irq::IrqSpread`, Kani: `spread_picks_least`), y queda ahí
+   hasta que se suelta. El núcleo que la recibe entra al kernel como con
+   cualquier interrupción (toma el lock grande), así que el protocolo de
+   `Irq.lean` no cambia. Una cell no elige el núcleo de su línea. Si se
+   sueltan líneas, el reparto puede quedar desparejo hasta las próximas.
+   `nosmp` arranca con uno solo.
 10. **ARM64 sin PAN (Raspberry Pi 4).** El Cortex-A72 es ARMv8.0: no tiene
    PAN, así que, como en un x86 sin SMAP, la CPU no impide que un bug del
    kernel lea o escriba una página de cell directamente. El diseño no lo

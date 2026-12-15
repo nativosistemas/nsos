@@ -1,6 +1,7 @@
 //! Lógica de las líneas de interrupción para drivers (hito 12) que no toca
 //! hardware: el registro de líneas reclamadas (cada una tiene a lo sumo un
-//! dueño), la entrada del IOAPIC que programa el kernel en x86_64 y la tabla
+//! dueño), el reparto de las líneas entre núcleos ([`IrqSpread`]), la
+//! entrada del IOAPIC que programa el kernel en x86_64 y la tabla
 //! `interrupt-map` de PCI del device tree en ARM64.
 //!
 //! El protocolo (enmascarar al entregar, `irq_ack` del dueño) está modelado
@@ -45,6 +46,55 @@ impl IrqClaims {
     pub fn release(&mut self, line: u32) {
         if line < MAX_LINES {
             self.bits[(line / 64) as usize] &= !(1 << (line % 64));
+        }
+    }
+}
+
+/// Núcleos entre los que se reparten las líneas (como `smp::MAX_CPUS`).
+pub const SPREAD_CPUS: usize = 8;
+
+/// Reparto de las líneas de interrupción entre núcleos: cuántas líneas con
+/// dueño atiende cada uno. Cada línea va a un solo núcleo, el que elige
+/// [`IrqSpread::assign`] al reclamarla.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IrqSpread {
+    lines: [u32; SPREAD_CPUS],
+}
+
+impl IrqSpread {
+    /// Ninguna línea asignada.
+    pub const fn new() -> IrqSpread {
+        IrqSpread {
+            lines: [0; SPREAD_CPUS],
+        }
+    }
+
+    /// Líneas que atiende el núcleo `cpu`.
+    pub fn lines(&self, cpu: usize) -> u32 {
+        self.lines.get(cpu).copied().unwrap_or(0)
+    }
+
+    /// Elige el núcleo de una línea nueva entre los `online` primeros (al
+    /// menos el 0, a lo sumo [`SPREAD_CPUS`]) y la anota: el que menos
+    /// líneas atiende y, a igual cantidad, el de índice más alto. Así la
+    /// primera línea va a un núcleo secundario y no al 0, que arranca el
+    /// sistema y atiende lo que no se reparte. Con un solo núcleo, el 0.
+    pub fn assign(&mut self, online: usize) -> usize {
+        let n = online.clamp(1, SPREAD_CPUS);
+        let mut best = n - 1;
+        for c in (0..n).rev() {
+            if self.lines[c] < self.lines[best] {
+                best = c;
+            }
+        }
+        self.lines[best] = self.lines[best].saturating_add(1);
+        best
+    }
+
+    /// La línea que atendía `cpu` se soltó.
+    pub fn release(&mut self, cpu: usize) {
+        if let Some(l) = self.lines.get_mut(cpu) {
+            *l = l.saturating_sub(1);
         }
     }
 }
@@ -177,6 +227,33 @@ mod tests {
     }
 
     #[test]
+    fn spread() {
+        let mut s = IrqSpread::new();
+        // Un núcleo: todo al 0 (también con 0 núcleos informados).
+        assert_eq!(s.assign(1), 0);
+        assert_eq!(s.assign(0), 0);
+        s.release(0);
+        s.release(0);
+        // Dos: primero al 1, después alternan.
+        assert_eq!(s.assign(2), 1);
+        assert_eq!(s.assign(2), 0);
+        assert_eq!(s.assign(2), 1);
+        assert_eq!((s.lines(0), s.lines(1)), (1, 2));
+        // Al soltar una del 1, la próxima va ahí.
+        s.release(1);
+        assert_eq!(s.assign(2), 1);
+        // Cuatro: los que no tienen ninguna, del más alto al más bajo.
+        assert_eq!(s.assign(4), 3);
+        assert_eq!(s.assign(4), 2);
+        assert_eq!(s.assign(4), 3);
+        // Más núcleos que los que se reparten: hasta `SPREAD_CPUS`.
+        assert_eq!(IrqSpread::new().assign(100), SPREAD_CPUS - 1);
+        // Soltar fuera de rango o sin líneas no hace nada.
+        s.release(SPREAD_CPUS);
+        assert_eq!(s.lines(SPREAD_CPUS), 0);
+    }
+
+    #[test]
     fn ioapic() {
         assert_eq!(ioapic_entry(59, 0, true), (59 | 1 << 15 | 1 << 16, 0));
         assert_eq!(ioapic_entry(59, 2, false), (59 | 1 << 15, 2 << 24));
@@ -281,5 +358,34 @@ mod proofs {
                 assert!((SPI_BASE..=INTID_MAX).contains(&id));
             }
         }
+    }
+
+    /// Con cualquier reparto previo y cualquier cantidad de núcleos en
+    /// marcha: la línea va a un núcleo en marcha (el 0 si no hay otro), al
+    /// que menos líneas atendía, y solo cambia su cuenta (en una). Soltarla
+    /// devuelve el reparto de antes.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn spread_picks_least() {
+        let lines: [u16; SPREAD_CPUS] = kani::any();
+        let mut s = IrqSpread {
+            lines: lines.map(u32::from),
+        };
+        let before = s.clone();
+        let online: usize = kani::any();
+        let c = s.assign(online);
+        let n = online.clamp(1, SPREAD_CPUS);
+        assert!(c < n);
+        for o in 0..SPREAD_CPUS {
+            if o < n {
+                assert!(before.lines(c) <= before.lines(o));
+            }
+            if o != c {
+                assert!(s.lines(o) == before.lines(o));
+            }
+        }
+        assert!(s.lines(c) == before.lines(c) + 1);
+        s.release(c);
+        assert!(s == before);
     }
 }

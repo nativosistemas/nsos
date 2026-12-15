@@ -159,6 +159,11 @@ pub fn register_cpu(index: usize) {
     APIC_IDS[index].store(id(), Ordering::Relaxed);
 }
 
+/// ID del APIC local del núcleo `index` (anotado por [`register_cpu`]).
+pub fn cpu_id(index: usize) -> u32 {
+    APIC_IDS[index].load(Ordering::Relaxed)
+}
+
 /// Manda el aviso entre núcleos ([`WAKE_VECTOR`]) al núcleo `index`. Con
 /// las interrupciones apagadas: el ICR es de este núcleo y se escribe en
 /// dos partes.
