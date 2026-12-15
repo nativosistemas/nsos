@@ -22,7 +22,8 @@
 //! * en un hilo (del kernel o en una syscall), durante un trabajo lento que
 //!   solo toca datos con lock propio ([`unlocked`]; hoy, el hilo de la
 //!   consola mientras escribe en el UART, y `mem_create` mientras busca y
-//!   pone a cero los marcos).
+//!   pone a cero los marcos), y al volver a ese hilo después de una
+//!   interrupción que lo tomó en el medio (también en [`nsos_smp_yield`]).
 //!
 //! Así, con el lock, el kernel es monoprocesador: las invariantes de un solo
 //! núcleo (las estructuras sin lock propio, las interrupciones apagadas como
@@ -296,6 +297,23 @@ fn release(site: Site) {
     BKL.serving.fetch_add(1, Ordering::Release);
 }
 
+/// El hilo actual de cada núcleo corre sin el lock grande ([`unlocked`]).
+/// El scheduler lo guarda en el hilo al dejarlo ([`take_free`]) y lo
+/// devuelve al núcleo que lo reanuda ([`set_free`]).
+static FREE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// El scheduler deja el hilo actual de este núcleo: ¿corría sin el lock
+/// grande? Lo borra del núcleo.
+pub fn take_free() -> bool {
+    FREE[cpu()].swap(false, Ordering::Relaxed)
+}
+
+/// El scheduler eligió en este núcleo un hilo que corre sin el lock grande
+/// (`free`) o con él.
+pub fn set_free(free: bool) {
+    FREE[cpu()].store(free, Ordering::Relaxed);
+}
+
 /// Corre `f` sin el lock grande, desde un hilo del kernel o desde una
 /// syscall, sin otros locks tomados (si no, otro núcleo con el lock grande
 /// podría esperar uno de ellos mientras este espera el grande). Es para trabajo
@@ -304,18 +322,43 @@ fn release(site: Site) {
 /// esto, el núcleo que lo hace frena toda entrada al kernel de los demás
 /// (una cell que hace syscalls en otro núcleo espera a que termine). Se
 /// suelta sobre la pila del hilo actual, como pide el modelo (`release` en
-/// `Smp.lean`). Si llega una interrupción, la ruta de entrada lo vuelve a
-/// tomar y el hilo sigue con él: al terminar, `f` lo toma solo si no lo
-/// tiene.
+/// `Smp.lean`).
+///
+/// Si llega una interrupción, la ruta de entrada lo vuelve a tomar como
+/// siempre, y la de salida lo suelta otra vez al volver a este hilo (en su
+/// pila, [`nsos_smp_yield`]): el hilo marca que corre sin el lock
+/// ([`FREE`]), y la marca viaja con él si el scheduler lo cambia de núcleo.
+/// Antes, el hilo seguía con el lock hasta terminar `f`: el hilo de la
+/// consola, interrumpido mientras escribía, lo tenía hasta 22 ms (x86_64) y
+/// `mem_create` hasta 86 ms (ARM64 emulado). Al terminar, `f` lo toma.
 pub fn unlocked<R>(f: impl FnOnce() -> R) -> R {
     crate::arch::cpu::without_interrupts(|| {
+        FREE[cpu()].store(true, Ordering::Relaxed);
         if BKL.owner.load(Ordering::Relaxed) == cpu() {
             release(Site::Unlocked);
         }
     });
     let r = f();
-    crate::arch::cpu::without_interrupts(enter);
+    crate::arch::cpu::without_interrupts(|| {
+        FREE[cpu()].store(false, Ordering::Relaxed);
+        enter();
+    });
     r
+}
+
+/// Vueltas a un hilo en [`unlocked`] después de una interrupción (con el
+/// lock suelto otra vez), desde el arranque.
+static FREE_RESUMES: AtomicU64 = AtomicU64::new(0);
+
+/// Vueltas a un hilo en [`unlocked`] después de una interrupción, desde el
+/// arranque.
+pub fn free_resumes() -> u64 {
+    FREE_RESUMES.load(Ordering::Relaxed)
+}
+
+/// ¿Tiene este núcleo el lock grande? (Para las pruebas.)
+pub fn holds_lock() -> bool {
+    BKL.owner.load(Ordering::Relaxed) == cpu()
 }
 
 /// Ruta de salida hacia un hilo del kernel: ya sobre la pila del hilo
@@ -330,6 +373,13 @@ pub fn unlocked<R>(f: impl FnOnce() -> R) -> R {
 #[no_mangle]
 extern "C" fn nsos_smp_yield() {
     let me = cpu();
+    if FREE[me].load(Ordering::Relaxed) {
+        // El hilo estaba en `unlocked`: sigue sin el lock.
+        FREE_RESUMES.fetch_add(1, Ordering::Relaxed);
+        KEEP[me].store(false, Ordering::Relaxed);
+        release(Site::Unlocked);
+        return;
+    }
     let keep = KEEP[me].swap(false, Ordering::Relaxed);
     if keep
         || BKL.next.load(Ordering::Relaxed) == BKL.serving.load(Ordering::Relaxed).wrapping_add(1)

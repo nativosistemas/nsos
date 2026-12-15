@@ -952,3 +952,30 @@ Segunda de las mejoras de SMP de la [hoja de ruta](hoja-de-ruta.md).
   núcleo 0` (la línea de `virtcon` va al núcleo 1), y muestra cuántas
   atendió cada núcleo.
 
+## Locks más finos (hecho)
+
+Última de las mejoras de SMP de la [hoja de ruta](hoja-de-ruta.md). Las
+mediciones de ktest (`lock grande con las cells`) mostraban dónde se notaba
+el lock grande: un núcleo lo tenía hasta 22-24 ms en x86_64 emulado y hasta
+76-86 ms en ARM64 emulado, y la búsqueda de marcos contiguos apagaba las
+interrupciones del núcleo hasta 75 ms en ARM64.
+
+* Un hilo en `smp::unlocked` (la consola mientras escribe en el UART,
+  `mem_create` mientras busca y pone a cero marcos) soltaba el lock grande,
+  pero apenas lo interrumpía el timer la ruta de entrada lo volvía a tomar
+  y el hilo seguía con él hasta terminar. Ahora el hilo marca que corre sin
+  el lock (por núcleo; el scheduler guarda la marca en el hilo si lo saca
+  y la devuelve al núcleo que lo reanuda), y la ruta de salida hacia él lo
+  suelta otra vez (`nsos_smp_yield`, sobre la pila del hilo, como pide
+  `Smp.lean`; el modelo no cambia).
+* La búsqueda de marcos contiguos (`pmm::alloc_contiguous`) va por tramos
+  de 64 comienzos (`FrameBitmap::alloc_contiguous_from`, Kani:
+  `alloc_contiguous_from_small`) y suelta el lock del allocador, que apaga
+  las interrupciones, entre tramo y tramo.
+* ktest suma `smp: un hilo sin el lock grande no lo retoma al volver de
+  una interrupción`: gira tres ticks dentro de `unlocked` y mira que su
+  núcleo no tenga el lock en ninguna muestra.
+* En el CI, la tenencia máxima bajó a 17-20 ms en x86_64 emulado y a 14 ms
+  en ARM64 emulado, y las interrupciones apagadas por un lock, a menos de
+  2,5 ms. Las tenencias largas que quedan se sueltan al ceder el lock en
+  el scheduler.

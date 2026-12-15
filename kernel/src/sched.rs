@@ -75,6 +75,10 @@ struct Thread {
     /// Hilo de servicio del kernel (la consola): no termina nunca y no
     /// cuenta en [`live_threads`].
     daemon: bool,
+    /// Corre sin el lock grande de SMP (`smp::unlocked`). Se guarda acá
+    /// cuando el hilo deja su núcleo y vuelve al núcleo que lo reanuda
+    /// (`smp::take_free`, `smp::set_free`).
+    free: bool,
 }
 
 // SAFETY: `frame` apunta dentro de la pila propia del hilo; solo el scheduler
@@ -201,6 +205,7 @@ pub fn init() {
         cell: None,
         kstack_top: 0,
         daemon: true,
+        free: false,
     };
     let mut cpus = [const { PerCpu::OFF }; MAX_CPUS];
     cpus[0] = PerCpu {
@@ -238,6 +243,7 @@ pub fn add_cpu(cpu: usize) {
         cell: None,
         kstack_top: 0,
         daemon: true,
+        free: false,
     });
     s.cpus[cpu] = PerCpu {
         online: true,
@@ -312,6 +318,7 @@ fn add_thread(name: &'static str, mut init: TrapFrame, cell: Option<Arc<Cell>>) 
         cell,
         kstack_top: top,
         daemon: false,
+        free: false,
     });
     s.ready.push_back(id);
     s.kick();
@@ -376,6 +383,7 @@ fn schedule_inner(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
     {
         let cur = s.find(cur_id).expect("hilo actual inexistente");
         cur.frame = frame;
+        cur.free = crate::smp::take_free();
         if cur.state == State::Running {
             cur.state = State::Ready;
         }
@@ -490,6 +498,7 @@ fn schedule_inner(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
         .expect("hilo listo inexistente");
     next.state = State::Running;
     crate::smp::set_running(next.name);
+    crate::smp::set_free(next.free);
     if next.cell.is_some() {
         s.cpus[crate::smp::cpu()].ran_cell = true;
     }
