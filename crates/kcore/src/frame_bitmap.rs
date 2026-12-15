@@ -42,6 +42,18 @@ fn bit_range(a: usize, b: usize) -> u64 {
     below_b & (u64::MAX << a)
 }
 
+/// Resultado de un tramo de búsqueda de marcos contiguos
+/// ([`FrameBitmap::alloc_contiguous_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    /// Reservados `n` marcos desde este.
+    Found(usize),
+    /// Sin presupuesto: seguir desde este marco (alineado).
+    Continue(usize),
+    /// No hay `n` marcos libres seguidos desde el comienzo pedido.
+    NotFound,
+}
+
 /// Bitmap de marcos físicos sobre un almacenamiento prestado.
 pub struct FrameBitmap<'a> {
     bits: &'a mut [u64],
@@ -146,20 +158,49 @@ impl<'a> FrameBitmap<'a> {
 
     /// Reserva `n` marcos contiguos alineados a `align` marcos (potencia de 2).
     pub fn alloc_contiguous(&mut self, n: usize, align: usize) -> Option<usize> {
-        if n == 0 || !align.is_power_of_two() || n > self.free {
-            return None;
+        match self.alloc_contiguous_from(0, n, align, usize::MAX) {
+            Search::Found(f) => Some(f),
+            Search::Continue(_) | Search::NotFound => None,
         }
-        let mut f = 0;
-        while f + n <= self.nframes {
+    }
+
+    /// Un tramo de [`alloc_contiguous`](Self::alloc_contiguous): busca desde
+    /// el marco `from` (redondeado hacia arriba a `align`) y prueba a lo
+    /// sumo `budget` comienzos. Si encuentra los `n` marcos los reserva
+    /// ([`Search::Found`]); si se le acaba el presupuesto, no cambia nada y
+    /// dice desde dónde seguir ([`Search::Continue`], siempre más adelante
+    /// que `from`). Así el kernel puede soltar el lock del allocador entre
+    /// tramos: una búsqueda larga (mucha memoria fragmentada) no tiene las
+    /// interrupciones apagadas todo el tiempo. Lo que se libera entre tramos
+    /// antes de `from` no se ve en esta búsqueda.
+    pub fn alloc_contiguous_from(
+        &mut self,
+        from: usize,
+        n: usize,
+        align: usize,
+        budget: usize,
+    ) -> Search {
+        if n == 0 || !align.is_power_of_two() || n > self.free {
+            return Search::NotFound;
+        }
+        let Some(mut f) = from.checked_next_multiple_of(align) else {
+            return Search::NotFound;
+        };
+        let mut tries = 0;
+        while f.checked_add(n).is_some_and(|end| end <= self.nframes) {
+            if tries == budget {
+                return Search::Continue(f);
+            }
+            tries += 1;
             match self.last_used(f, n) {
                 Some(used) => f = next_start(used, align),
                 None => {
                     self.mark(f, f + n, true);
-                    return Some(f);
+                    return Search::Found(f);
                 }
             }
         }
-        None
+        Search::NotFound
     }
 
     /// El último marco ocupado de `[f, f+n)`, si hay alguno. Recorre de a
@@ -435,6 +476,40 @@ mod proofs {
         assert!(invariant(&b));
     }
 
+    /// Un tramo de la búsqueda (`alloc_contiguous_from`), con hasta 8
+    /// marcos, cualquier comienzo, `n`, alineación y presupuesto: si
+    /// encuentra, los marcos estaban libres, están alineados, dentro del
+    /// rango y después de `from`, y no toca ningún otro; si se le acaba el
+    /// presupuesto, no cambia nada y sigue alineado y más adelante que
+    /// `from` (la búsqueda por tramos avanza y termina); si no encuentra, no
+    /// cambia nada.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn alloc_contiguous_from_small() {
+        let before: [u64; W] = kani::any();
+        let mut bits = before;
+        let mut b = any_state(&mut bits, 8);
+        let free0 = b.free;
+        let (from, n, align, budget): (usize, usize, usize, usize) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(from <= 8 && n <= 8 && align <= 8 && budget <= 9);
+        match b.alloc_contiguous_from(from, n, align, budget) {
+            Search::Found(f) => {
+                assert!(f % align == 0 && f >= from && f + n <= b.nframes);
+                assert!(taken(&b, &before, f, f + n));
+                assert!(same_outside(&b, &before, f, f + n));
+                assert!(b.free == free0 - n);
+            }
+            Search::Continue(g) => {
+                assert!(budget == 0 || g > from);
+                assert!(g >= from && g % align == 0);
+                assert!(same_outside(&b, &before, 0, 0));
+            }
+            Search::NotFound => assert!(same_outside(&b, &before, 0, 0)),
+        }
+        assert!(invariant(&b));
+    }
+
     /// `new` con cualquier tamaño: todo ocupado y sin marcos libres.
     #[kani::proof]
     #[kani::unwind(3)]
@@ -549,6 +624,54 @@ mod tests {
         assert_eq!(b.free_count(), 64 - 1 - 8 - 4);
         assert_eq!(b.alloc_contiguous(100, 1), None);
         assert_eq!(b.alloc_contiguous(2, 3), None); // alineación inválida
+    }
+
+    /// La búsqueda por tramos encuentra lo mismo que la entera, con
+    /// cualquier presupuesto, sobre bitmaps seudoaleatorios.
+    #[test]
+    fn search_by_steps_matches_whole() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..300 {
+            let nframes = 300;
+            let mut bits = make(nframes);
+            let mut b = FrameBitmap::new(&mut bits, nframes);
+            b.release_region(0, nframes as u64 * FRAME_SIZE);
+            for f in 0..nframes {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if x.is_multiple_of(5) {
+                    b.reserve_region(f as u64 * FRAME_SIZE, FRAME_SIZE);
+                }
+            }
+            let n = 1 + (x % 12) as usize;
+            let align = 1 << ((x >> 8) % 4);
+            let budget = 1 + (x >> 16) as usize % 5;
+            let mut copy = b.bits.to_vec();
+            let mut whole = FrameBitmap {
+                bits: &mut copy,
+                nframes: b.nframes,
+                free: b.free,
+                hint: 0,
+            };
+            let want = whole.alloc_contiguous(n, align);
+            let mut from = 0;
+            let mut steps = 0;
+            let got = loop {
+                steps += 1;
+                match b.alloc_contiguous_from(from, n, align, budget) {
+                    Search::Found(f) => break Some(f),
+                    Search::NotFound => break None,
+                    Search::Continue(g) => {
+                        assert!(g > from);
+                        from = g;
+                    }
+                }
+            };
+            assert_eq!(got, want);
+            assert_eq!(b.bits[..], whole.bits[..]);
+            assert!(steps <= nframes + 1);
+        }
     }
 
     #[test]

@@ -39,6 +39,10 @@ const TESTS: &[Test] = &[
         "smp: un hilo despertado corre enseguida en un núcleo libre",
         wake_ipi,
     ),
+    (
+        "smp: un hilo sin el lock grande no lo retoma al volver de una interrupción",
+        unlocked_stays_free,
+    ),
     ("ipc: extremo en su propia cola se libera", ipc_self_loop),
     ("ipc: ciclo de dos canales se libera", ipc_two_cycle),
     ("ipc: extremo alcanzable no se libera", ipc_reachable_kept),
@@ -683,6 +687,36 @@ fn wake_ipi() -> Result<(), &'static str> {
         median < MAX_MEDIAN_NS,
         "el hilo despertado esperó el tick (sin aviso entre núcleos)",
     )
+}
+
+/// Un hilo que corre sin el lock grande (`smp::unlocked`) no lo retoma
+/// cuando lo interrumpe el timer: la ruta de entrada lo toma para atender
+/// la interrupción y la de salida lo suelta al volver al hilo. Antes, el
+/// hilo seguía con el lock hasta el final de `unlocked`, y los demás núcleos
+/// no podían entrar al kernel mientras tanto. Gira tres ticks mirando si
+/// su núcleo tiene el lock.
+fn unlocked_stays_free() -> Result<(), &'static str> {
+    const SPIN_NS: u64 = 3 * 1_000_000_000 / crate::TIMER_HZ as u64;
+    let resumes0 = crate::smp::free_resumes();
+    let (mut samples, mut held) = (0u64, 0u64);
+    crate::smp::unlocked(|| {
+        let t0 = time::now_ns();
+        while time::now_ns() - t0 < SPIN_NS {
+            if cpu::without_interrupts(crate::smp::holds_lock) {
+                held += 1;
+            }
+            samples += 1;
+        }
+    });
+    let resumes = crate::smp::free_resumes() - resumes0;
+    kprint!(
+        "({} vueltas después de una interrupción, {} de {} muestras con el lock) ",
+        resumes,
+        held,
+        samples
+    );
+    check(resumes > 0, "ninguna interrupción llegó mientras giraba")?;
+    check(held == 0, "el hilo retomó el lock grande en unlocked")
 }
 
 // ------------------------------------------------- recolector de IPC

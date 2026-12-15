@@ -25,7 +25,8 @@ salida, y solo él elige hilos. Las reglas:
   si otro núcleo lo espera (y se vuelve a pedir, `lock`); en el hilo *idle*
   antes de `hlt`/`wfi`; o en un hilo (del kernel o en una syscall)
   durante trabajo lento que solo toca datos con lock propio
-  (`smp::unlocked`).
+  (`smp::unlocked`), también al volver a ese hilo después de una
+  interrupción que lo tomó en el medio.
 
 ## Qué se demuestra
 

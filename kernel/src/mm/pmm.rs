@@ -2,11 +2,21 @@
 //!
 //! Envuelve el `FrameBitmap` de `nsos-kcore` (lógica pura, testeada en el
 //! host) con un lock y lo inicializa desde el mapa de memoria de Limine.
+//!
+//! El lock apaga las interrupciones (lo usan también rutas de
+//! interrupción), así que se tiene poco: la búsqueda de marcos contiguos va
+//! por tramos de [`SEARCH_STEP`] comienzos y suelta el lock entre uno y
+//! otro. Con mucha memoria fragmentada, la búsqueda entera llegó a tener
+//! las interrupciones apagadas 75 ms en un ARM64 emulado.
 
 use super::{phys_to_virt, PhysAddr};
 use crate::boot::limine::{MemKind, Memmap};
 use crate::sync::IrqSpinLock;
-use nsos_kcore::frame_bitmap::{FrameBitmap, FRAME_SIZE};
+use nsos_kcore::frame_bitmap::{FrameBitmap, Search, FRAME_SIZE};
+
+/// Comienzos que prueba la búsqueda de marcos contiguos con el lock tomado,
+/// antes de soltarlo y seguir (`FrameBitmap::alloc_contiguous_from`).
+const SEARCH_STEP: usize = 64;
 
 static PMM: IrqSpinLock<Option<FrameBitmap<'static>>> = IrqSpinLock::new(None);
 
@@ -73,10 +83,21 @@ pub fn alloc_frame() -> Option<PhysAddr> {
     Some(phys)
 }
 
-/// Reserva `n` marcos contiguos (sin poner a cero).
+/// Reserva `n` marcos contiguos (sin poner a cero). Busca por tramos,
+/// soltando el lock entre uno y otro (ver el módulo).
 pub fn alloc_contiguous(n: usize, align_frames: usize) -> Option<PhysAddr> {
-    let f = PMM.lock().as_mut()?.alloc_contiguous(n, align_frames)?;
-    Some(f as u64 * FRAME_SIZE)
+    let mut from = 0;
+    loop {
+        let step = PMM
+            .lock()
+            .as_mut()?
+            .alloc_contiguous_from(from, n, align_frames, SEARCH_STEP);
+        match step {
+            Search::Found(f) => return Some(f as u64 * FRAME_SIZE),
+            Search::NotFound => return None,
+            Search::Continue(next) => from = next,
+        }
+    }
 }
 
 /// Libera un marco.
