@@ -43,6 +43,11 @@
 //! enseguida y no en el próximo tick de ese núcleo. Qué núcleos avisar lo
 //! decide `nsos_kcore::sched::kicks` (Kani: `kicks_are_sound`).
 //!
+//! **Interrupciones de dispositivos.** Cada línea va a un solo núcleo,
+//! elegido al entregársela a un driver (`crate::irq::claim`: el núcleo en
+//! marcha que menos líneas atiende). El que la recibe entra al kernel como
+//! con cualquier otra interrupción.
+//!
 //! # Invariantes
 //! - El lock es del núcleo, no del hilo: un hilo del kernel que cambia de
 //!   núcleo lo encuentra tomado por el nuevo.

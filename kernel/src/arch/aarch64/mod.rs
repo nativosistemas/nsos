@@ -175,9 +175,9 @@ pub mod irq {
         gic::valid_spi(id)
     }
 
-    /// Por nivel, hacia el núcleo 0, habilitada.
-    pub fn route(id: u32) {
-        gic::route_spi(id)
+    /// Por nivel, hacia el núcleo `cpu`, habilitada.
+    pub fn route(id: u32, cpu: usize) {
+        gic::route_spi(id, cpu)
     }
 
     /// Enmascarar.

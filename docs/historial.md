@@ -923,3 +923,32 @@ Primera de las mejoras de SMP de la [hoja de ruta](hoja-de-ruta.md).
   un hilo despierta a otro y espera sin el lock grande ni ceder su núcleo;
   mide cuánto tarda el otro en correr (mediana de 20 rondas, menos de un
   décimo de tick) y que los avisos se mandan y llegan.
+
+## Interrupciones repartidas entre núcleos (hecho)
+
+Segunda de las mejoras de SMP de la [hoja de ruta](hoja-de-ruta.md).
+
+* Antes, todas las líneas de interrupción de dispositivos iban al núcleo 0
+  (el IOAPIC al APIC del BSP, el GIC a la interfaz de CPU 0): con varios
+  drivers, un solo núcleo entraba al kernel por todas.
+* Ahora cada línea va a un solo núcleo, elegido al entregársela a un
+  driver (`irq::claim`): entre los núcleos en marcha, el que menos líneas
+  atiende y, a igual cantidad, el de índice más alto (la primera línea va
+  a un secundario). La cuenta está en `nsos_kcore::irq::IrqSpread` (Kani:
+  `spread_picks_least`: el elegido está en marcha y era el de menos
+  líneas, solo cambia su cuenta, y soltar la línea la deja como antes).
+  La línea queda en su núcleo hasta que se suelta.
+* x86_64: la entrada del IOAPIC apunta al ID del APIC local del núcleo
+  (el que anota cada núcleo al prepararse); con el remapeo de
+  interrupciones del IOMMU, se reescribe la entrada de su tabla
+  (`iommu::route_ioapic_pin`). ARM64: `GICD_ITARGETSR` con el bit de la
+  interfaz de CPU del núcleo. En los dos casos el destino se fija con la
+  línea enmascarada y recién después se habilita.
+* El modelo de `Irq.lean` no cambia: el núcleo que recibe la interrupción
+  entra al kernel como con cualquier otra (toma el lock grande), así que
+  `on_irq`, `irq_ack` y `wait` siguen serializados.
+* ktest suma `las interrupciones llegaron al núcleo de su línea` y, con
+  varios núcleos, `SMP: las interrupciones de dispositivos no van todas al
+  núcleo 0` (la línea de `virtcon` va al núcleo 1), y muestra cuántas
+  atendió cada núcleo.
+

@@ -1226,6 +1226,26 @@ pub fn run_cells() -> bool {
             "virtcon recibió interrupciones (Irq + wait + irq_ack)",
             crate::irq::delivered() > 0,
         );
+        // Cada línea va al núcleo que se le eligió al reclamarla; con
+        // varios núcleos, la primera va a uno que no es el 0.
+        let per_cpu: alloc::vec::Vec<u64> = (0..crate::smp::online())
+            .map(crate::irq::delivered_on)
+            .collect();
+        kprintln!(
+            "ktest: interrupciones de dispositivos por núcleo: {:?}, {} en otro núcleo que el de su línea",
+            per_cpu,
+            crate::irq::delivered_elsewhere()
+        );
+        check(
+            "las interrupciones llegaron al núcleo de su línea",
+            crate::irq::delivered_elsewhere() == 0,
+        );
+        if crate::smp::online() > 1 {
+            check(
+                "SMP: las interrupciones de dispositivos no van todas al núcleo 0",
+                per_cpu[1..].iter().sum::<u64>() > 0,
+            );
+        }
         check(
             "virtcon (driver virtio) terminó con 0",
             status("virtcon") == Some(Exited(0)),

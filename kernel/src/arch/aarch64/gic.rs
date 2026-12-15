@@ -99,18 +99,26 @@ pub fn valid_spi(id: u32) -> bool {
     (32..lines.min(1020)).contains(&id)
 }
 
-/// Prepara una SPI de un dispositivo PCI: por nivel, hacia el núcleo 0, y
-/// la habilita.
-pub fn route_spi(id: u32) {
+/// Prepara una SPI de un dispositivo PCI: por nivel, hacia la interfaz de
+/// CPU del núcleo `cpu` (índice de `crate::smp`, su bit anotado por
+/// [`init_cpu`]), y la habilita. La SPI está deshabilitada (sin dueño):
+/// primero se fija el destino y recién después se habilita.
+pub fn route_spi(id: u32, cpu: usize) {
     let cfg = GICD_ICFGR + 4 * (id as u64 / 16);
     let shift = (id % 16) * 2;
     write(&GICD, cfg, read(&GICD, cfg) & !(0b11 << shift)); // por nivel
     let tgt = GICD_ITARGETSR + (id as u64 & !3);
     let tshift = (id % 4) * 8;
+    // Un núcleo sin bit anotado (no debería: solo se eligen núcleos en
+    // marcha) recibiría nada; entonces, al 0.
+    let bit = match TARGETS[cpu].load(Ordering::Relaxed) {
+        0 => TARGETS[0].load(Ordering::Relaxed).max(1),
+        b => b,
+    };
     write(
         &GICD,
         tgt,
-        (read(&GICD, tgt) & !(0xFF << tshift)) | (1 << tshift),
+        (read(&GICD, tgt) & !(0xFF << tshift)) | (bit << tshift),
     );
     enable(id);
 }
@@ -119,7 +127,7 @@ pub fn route_spi(id: u32) {
 /// del IOMMU.
 #[allow(dead_code)]
 pub fn route_spi_edge(id: u32) {
-    route_spi(id);
+    route_spi(id, 0);
     let cfg = GICD_ICFGR + 4 * (id as u64 / 16);
     let shift = (id % 16) * 2;
     write(&GICD, cfg, read(&GICD, cfg) | 0b10 << shift);

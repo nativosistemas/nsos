@@ -555,6 +555,29 @@ pub fn init() {
     *IOMMU.lock() = Some(Iommu { dmar, units });
 }
 
+/// Cambia el destino de la entrada de remapeo del pin `pin` del IOAPIC
+/// (índice = pin) al APIC `dest`, en las unidades que remapean las líneas
+/// del IOAPIC. Lo usa `ioapic::route` con el pin enmascarado.
+pub fn route_ioapic_pin(pin: u32, dest: u8) {
+    let mut g = IOMMU.lock();
+    let Some(Iommu { dmar, units }) = g.as_mut() else {
+        return;
+    };
+    for (base, u) in units.iter_mut() {
+        if u.irt.is_none() {
+            continue;
+        }
+        let Some(d) = dmar.units.iter().find(|d| d.base == *base) else {
+            continue;
+        };
+        if let Some((_, src)) = d.ioapics.first() {
+            let sid = vtd::source_id(src.bus, src.dev, src.func);
+            let v = super::ioapic::VECTOR_BASE + pin as u8;
+            u.set_irte(pin as u64, vtd::irte(v, dest, sid, true));
+        }
+    }
+}
+
 /// ¿Está prendido el remapeo de interrupciones en todas las unidades?
 pub fn remapping() -> bool {
     IOMMU
