@@ -214,8 +214,9 @@ Ordenado por gravedad para el objetivo del proyecto (aislamiento).
    `mem_create` pone a cero los marcos, sin el lock para no sumar a esto,
    y lo vuelven a soltar si una interrupción los toma en el medio; la
    búsqueda de marcos contiguos va por tramos de 64 comienzos, sin tener
-   apagadas las interrupciones de un núcleo más que un tramo; y un núcleo que recibe el lock de vuelta con un tick pendiente lo tiene
-   hasta el tick siguiente, para que su hilo corra);
+   apagadas las interrupciones de un núcleo más que un tramo; y un núcleo
+   que recibe el lock de vuelta con un tick pendiente lo tiene hasta el
+   tick siguiente, para que su hilo corra);
    (b) `kill` sobre una cell que corre en otro núcleo surte efecto en su
    próxima entrada al kernel o su próximo tick (a lo sumo una porción de
    tiempo): los avisos entre núcleos (IPI) van solo a núcleos ociosos,
