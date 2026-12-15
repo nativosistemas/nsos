@@ -29,6 +29,7 @@ ARCH=aarch64 tools/migrate-test.sh  # solo la migración entre dos QEMU
 | El kernel no lee páginas de cells | SMAP (si la CPU lo tiene) | PAN (ARMv8.1; Cortex-A76 de la Pi 5, que es la CPU por defecto en QEMU, sí; Cortex-A72 de la Pi 4, no) |
 | W^X | en las tablas | en las tablas y además `SCTLR_EL1.WXN` (lo escribible nunca se ejecuta) |
 | Timer | APIC (calibrado con el PIT) | generic timer virtual (PPI 27) con GICv2 |
+| Avisos entre núcleos | IPI fija del APIC local (vector `0xF0`) | SGI 0 del GICv2 |
 | Consola | COM1 | PL011 del device tree (con búfer hasta que se mapea; si el kernel muere antes, el búfer sale por semihosting) |
 | Descubrir dispositivos | direcciones fijas y PCI por CF8/CFC | device tree de Limine (request DTB) y PCI por ECAM |
 | BAR de E/S de PCI | los asigna el firmware | los asigna el kernel (asignador verificado); la cell los usa con la misma capacidad `IoPorts` y el kernel los traduce a la ventana de E/S |

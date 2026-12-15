@@ -198,7 +198,8 @@ pub fn ap_entry() -> u64 {
 
 /// Prepara un núcleo secundario, ya en las tablas del kernel y en su pila:
 /// GDT, TSS (el suyo), IDT, `syscall`, las protecciones de la CPU y su APIC
-/// local (el timer arranca en [`time::init_ap`]). No toma el lock grande ni
+/// local (el timer arranca en [`time::init_ap`]; acá solo se anota su ID
+/// para los avisos entre núcleos). No toma el lock grande ni
 /// toca estructuras compartidas salvo las propias del núcleo.
 pub fn init_ap(index: usize) {
     gdt::load(index);
@@ -206,6 +207,13 @@ pub fn init_ap(index: usize) {
     syscall::init(index);
     kpti::loaded_plain(crate::mm::kernel_root());
     paging::harden_ap();
+    apic::register_cpu(index);
+}
+
+/// Avisa al núcleo `index` que hay hilos listos (`crate::sched`): le manda
+/// una interrupción entre núcleos y, al atenderla, pasa por el scheduler.
+pub fn wake_cpu(index: usize) {
+    apic::send_wake(index);
 }
 
 /// Cede la CPU al scheduler mediante una interrupción de software.

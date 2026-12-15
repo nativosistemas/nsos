@@ -34,6 +34,15 @@
 //! Los hilos del kernel no corren en paralelo entre sí (tienen el lock
 //! mientras corren); las cells sí.
 //!
+//! **Avisos entre núcleos.** Un núcleo ocioso está detenido en su hilo
+//! *idle* (`hlt`/`wfi`) hasta la próxima interrupción. Cuando quedan hilos
+//! listos, el scheduler le manda a uno una interrupción entre núcleos
+//! (`arch::wake_cpu`: una IPI fija del APIC local en x86_64, una SGI del GIC
+//! en ARM64); al atenderla, entra al kernel como con cualquier
+//! interrupción (toma el lock) y pasa por el scheduler. Así el hilo corre
+//! enseguida y no en el próximo tick de ese núcleo. Qué núcleos avisar lo
+//! decide `nsos_kcore::sched::kicks` (Kani: `kicks_are_sound`).
+//!
 //! # Invariantes
 //! - El lock es del núcleo, no del hilo: un hilo del kernel que cambia de
 //!   núcleo lo encuentra tomado por el nuevo.
@@ -183,6 +192,19 @@ pub fn long_holds() -> [u64; 4] {
 /// Un tick del timer en este núcleo (lo cuentan las arquitecturas).
 pub fn count_tick() {
     TICKS[cpu()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Avisos entre núcleos recibidos por cada núcleo, desde el arranque.
+static WAKES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Llegó un aviso de otro núcleo a este (lo cuentan las arquitecturas).
+pub fn count_wake() {
+    WAKES[cpu()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Avisos entre núcleos que recibió el núcleo `c` desde el arranque.
+pub fn wakes(c: usize) -> u64 {
+    WAKES[c].load(Ordering::Relaxed)
 }
 
 /// Pone en cero lo medido.

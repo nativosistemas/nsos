@@ -27,8 +27,9 @@
 //! núcleo tiene su hilo actual, su *idle*, su zombie y su reloj de cobro
 //! ([`PerCpu`]). Todo corre con el lock grande del kernel, así que el
 //! scheduler no tiene más exclusión que la que ya tenía. Un hilo despertado
-//! lo toma el primer núcleo que pase por el scheduler (el suyo con el
-//! *handoff*; uno ocioso, en su próximo tick).
+//! lo toma el primer núcleo que pase por el scheduler: el suyo con el
+//! *handoff*, o uno ocioso, al que se le avisa con una interrupción entre
+//! núcleos ([`Scheduler::kick`]) para que no espere su próximo tick.
 //!
 //! Un hilo puede pertenecer a una cell: entonces corre en anillo 3 con el
 //! espacio de direcciones de la cell, y al cambiar a él se cargan su CR3 y
@@ -92,6 +93,9 @@ struct PerCpu {
     since_ns: u64,
     /// ¿Corrió alguna vez un hilo de una cell en este núcleo?
     ran_cell: bool,
+    /// ¿Se le avisó que hay hilos listos y todavía no pasó por el
+    /// scheduler? (Ver [`Scheduler::kick`].)
+    kicked: bool,
 }
 
 impl PerCpu {
@@ -102,6 +106,7 @@ impl PerCpu {
         zombie: None,
         since_ns: 0,
         ran_cell: false,
+        kicked: false,
     };
 }
 
@@ -123,6 +128,8 @@ struct Scheduler {
     handoff: Option<(ThreadId, Option<ThreadId>)>,
     /// Veces que corrió el destino de un handoff.
     handoffs: u64,
+    /// Avisos mandados a núcleos ociosos ([`Scheduler::kick`]).
+    kicks: u64,
     /// Tiempo de CPU de cada hilo del kernel (menos los *idle*), por nombre:
     /// con varios núcleos, lo corren con el lock grande.
     kernel_ns: Vec<(&'static str, u64)>,
@@ -146,6 +153,38 @@ impl Scheduler {
     /// ¿Es `id` el hilo actual de algún núcleo?
     fn running(&self, id: ThreadId) -> bool {
         self.cpus.iter().any(|c| c.online && c.current == id)
+    }
+
+    /// Si quedan hilos listos y hay núcleos ociosos (en su hilo *idle*), les
+    /// avisa con una interrupción entre núcleos (`arch::wake_cpu`) para que
+    /// pasen por el scheduler ya, y no en su próximo tick. A cuáles lo
+    /// decide `nsos_kcore::sched::kicks`: ni al propio ni a uno ya avisado,
+    /// y no a más que los hilos listos. Se llama con un hilo nuevo en la
+    /// cola y al terminar de elegir (quedó alguno sin núcleo).
+    ///
+    /// Con el lock grande (como todo el scheduler): un núcleo ocioso no
+    /// puede tomar un hilo entre que se lo mira y se le avisa. Un aviso de
+    /// más (el núcleo pasó por el scheduler antes por su timer) solo lo
+    /// hace pasar otra vez.
+    fn kick(&mut self) {
+        let me = crate::smp::cpu();
+        let (mut idle, mut kicked) = (0u32, 0u32);
+        for (i, c) in self.cpus.iter().enumerate() {
+            if c.online && c.current == c.idle {
+                idle |= 1 << i;
+            }
+            if c.kicked {
+                kicked |= 1 << i;
+            }
+        }
+        let to = nsos_kcore::sched::kicks(idle, kicked, me, self.ready.len());
+        for (i, c) in self.cpus.iter_mut().enumerate() {
+            if to & (1 << i) != 0 {
+                c.kicked = true;
+                self.kicks += 1;
+                crate::arch::wake_cpu(i);
+            }
+        }
     }
 }
 
@@ -178,6 +217,7 @@ pub fn init() {
         timers: Vec::new(),
         handoff: None,
         handoffs: 0,
+        kicks: 0,
         kernel_ns: Vec::with_capacity(KERNEL_NAMES),
     });
 }
@@ -206,6 +246,7 @@ pub fn add_cpu(cpu: usize) {
         zombie: None,
         since_ns: crate::arch::time::now_ns(),
         ran_cell: false,
+        kicked: false,
     };
 }
 
@@ -273,6 +314,7 @@ fn add_thread(name: &'static str, mut init: TrapFrame, cell: Option<Arc<Cell>>) 
         daemon: false,
     });
     s.ready.push_back(id);
+    s.kick();
     id
 }
 
@@ -324,6 +366,8 @@ fn schedule_inner(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
     // Ya estamos en la pila del hilo actual: la del zombie anterior de este
     // núcleo se puede liberar sin riesgo.
     s.here().zombie = None;
+    // Si se le había avisado, ya pasó por acá.
+    s.here().kicked = false;
 
     let cur_id = s.current();
     let idle = s.here().idle;
@@ -434,6 +478,11 @@ fn schedule_inner(frame: *mut TrapFrame, tick: bool) -> *mut TrapFrame {
     let here = s.here();
     here.current = next_id;
     here.since_ns = now;
+    // Lo que quedó en la cola (un plazo vencido, el hilo que este núcleo
+    // dejó), para un núcleo ocioso.
+    if !s.ready.is_empty() {
+        s.kick();
+    }
     let next = s
         .threads
         .iter_mut()
@@ -478,9 +527,11 @@ pub fn wake(id: ThreadId) {
     let Some(s) = g.as_mut() else { return };
     let current = s.current();
     // El primer hilo que despierta quien armó un handoff es su destino.
+    let mut target = false;
     if let Some((from, to @ None)) = &mut s.handoff {
         if *from == current && id != current {
             *to = Some(id);
+            target = true;
         }
     }
     let running = s.running(id);
@@ -493,6 +544,11 @@ pub fn wake(id: ThreadId) {
             } else {
                 t.state = State::Ready;
                 s.ready.push_back(id);
+                // El destino de un handoff corre en este núcleo cuando quien
+                // lo armó se bloquee: no hace falta otro.
+                if !target {
+                    s.kick();
+                }
             }
         }
     }
@@ -521,6 +577,11 @@ pub fn handoff_disarm() {
 /// Veces que corrió el destino de un handoff.
 pub fn handoffs() -> u64 {
     SCHED.lock().as_ref().map(|s| s.handoffs).unwrap_or(0)
+}
+
+/// Avisos mandados a núcleos ociosos desde el arranque.
+pub fn kicks() -> u64 {
+    SCHED.lock().as_ref().map(|s| s.kicks).unwrap_or(0)
 }
 
 /// Despierta al hilo actual cuando el reloj llegue a `deadline_ns` (si

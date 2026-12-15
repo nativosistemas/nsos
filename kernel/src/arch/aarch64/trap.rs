@@ -321,25 +321,32 @@ pub fn count(id: u32) -> u32 {
 
 fn irq(raw: *mut TrapFrame) -> *mut TrapFrame {
     let t0 = time::now_ns();
-    let id = gic::ack();
+    let iar = gic::ack();
+    let id = gic::intid(iar);
     COUNTS[id as usize % 1024].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     match id {
         gic::SPURIOUS => raw,
         time::TIMER_INTID => {
             time::on_tick();
-            gic::eoi(id);
+            gic::eoi(iar);
             crate::smp::note_irq(time::now_ns().saturating_sub(t0));
             sched::tick(raw)
         }
+        // Aviso de otro núcleo: hay hilos listos.
+        gic::WAKE_SGI => {
+            gic::eoi(iar);
+            crate::smp::count_wake();
+            sched::schedule(raw)
+        }
         id if gic::valid_spi(id) => {
             crate::irq::on_irq(id);
-            gic::eoi(id);
+            gic::eoi(iar);
             crate::smp::note_irq(time::now_ns().saturating_sub(t0));
             sched::schedule(raw)
         }
         _ => {
             crate::kprintln!("interrupción inesperada: INTID {}", id);
-            gic::eoi(id);
+            gic::eoi(iar);
             raw
         }
     }
