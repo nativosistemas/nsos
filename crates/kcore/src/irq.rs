@@ -386,6 +386,10 @@ mod proofs {
         }
         assert!(s.lines(c) == before.lines(c) + 1);
         s.release(c);
-        assert!(s == before);
+        // Núcleo por núcleo: comparar los arreglos enteros pasa por `memcmp`,
+        // que pide más vueltas de las que tiene la prueba.
+        for o in 0..SPREAD_CPUS {
+            assert!(s.lines(o) == before.lines(o));
+        }
     }
 }
