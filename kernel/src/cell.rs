@@ -116,12 +116,15 @@ pub struct MemObj {
     pub phys: PhysAddr,
     pub pages: usize,
     account: Arc<Account>,
+    /// Para DMA sin coherencia de caché: las cells lo mapean sin caché y el
+    /// kernel limpia e invalida sus líneas al crearlo y al liberarlo.
+    pub uncached: bool,
 }
 
 impl MemObj {
     /// Reserva `pages` marcos contiguos y los cobra a `account`.
     pub fn new(pages: usize, account: Arc<Account>) -> Option<Arc<MemObj>> {
-        Self::new_with(pages, account, false)
+        Self::new_with(pages, account, false, false)
     }
 
     /// Como [`new`](Self::new), pero busca y pone a cero los marcos sin el
@@ -129,10 +132,15 @@ impl MemObj {
     /// llegaba a 185 ms en que ningún otro núcleo entraba al kernel. Solo
     /// sin otros locks tomados (desde una syscall).
     pub fn new_unlocked(pages: usize, account: Arc<Account>) -> Option<Arc<MemObj>> {
-        Self::new_with(pages, account, true)
+        Self::new_with(pages, account, true, false)
     }
 
-    fn new_with(pages: usize, account: Arc<Account>, unlocked: bool) -> Option<Arc<MemObj>> {
+    fn new_with(
+        pages: usize,
+        account: Arc<Account>,
+        unlocked: bool,
+        uncached: bool,
+    ) -> Option<Arc<MemObj>> {
         account.charge_kmem(MEMOBJ_KMEM).ok()?;
         if account.charge(pages as u64).is_err() {
             account.refund_kmem(MEMOBJ_KMEM);
@@ -161,7 +169,19 @@ impl MemObj {
             phys,
             pages,
             account,
+            uncached,
         }))
+    }
+
+    /// Como [`new`](Self::new), para DMA de un dispositivo sin coherencia
+    /// de caché (la GENET de la Raspberry Pi 4): las cells lo mapean sin
+    /// caché y el kernel saca de la caché las líneas que dejó ponerlo a
+    /// cero, antes de que el dispositivo lo use.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn new_uncached(pages: usize, account: Arc<Account>) -> Option<Arc<MemObj>> {
+        let m = Self::new_with(pages, account, false, true)?;
+        crate::arch::cpu::dcache_clean_invalidate(phys_to_virt(m.phys), m.size());
+        Some(m)
     }
 
     /// Objeto nuevo con `data` al principio (el resto a cero), pagado por el
@@ -189,6 +209,11 @@ impl MemObj {
 
 impl Drop for MemObj {
     fn drop(&mut self) {
+        if self.uncached {
+            // Lo que el procesador haya traído especulando por el HHDM
+            // mientras el dispositivo escribía no debe sobrevivir.
+            crate::arch::cpu::dcache_clean_invalidate(phys_to_virt(self.phys), self.size());
+        }
         for i in 0..self.pages {
             pmm::free_frame(self.phys + i as u64 * PAGE_SIZE);
         }
@@ -197,10 +222,23 @@ impl Drop for MemObj {
     }
 }
 
-/// Rango de puertos `[base, base+len)` entregado a un driver.
-pub struct PortRange {
-    pub base: u16,
-    pub len: u16,
+/// Registros de un dispositivo entregados a un driver (la capacidad
+/// `IoPorts`).
+pub enum PortRange {
+    /// Puertos de E/S `[base, base+len)` (en ARM64, de la ventana de E/S de
+    /// PCI).
+    Pio { base: u16, len: u16 },
+    /// Registros MMIO de un dispositivo de plataforma, de `len` bytes, que
+    /// el kernel ya mapeó sin caché en `virt`. Solo accesos alineados
+    /// (`kcore::platform::mmio_offset`). Si hay `dma` (base y largo de la
+    /// ventana de DMA del driver), cada escritura pasa por la guardia del DMA
+    /// de la GENET (`kcore::dmaguard`).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    Mmio {
+        virt: u64,
+        len: u64,
+        dma: Option<(u64, u64)>,
+    },
 }
 
 /// Imagen ELF inmutable (un módulo del bootloader). Validarla es trabajo de
@@ -1028,6 +1066,9 @@ impl Cell {
         let mut f = flags::USER | flags::NO_EXECUTE;
         if write {
             f |= flags::WRITABLE;
+        }
+        if obj.uncached {
+            f |= flags::NO_CACHE;
         }
         let mut alloc = || alloc_charged(&self.account);
         for i in 0..obj.pages as u64 {

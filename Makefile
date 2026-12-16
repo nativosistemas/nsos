@@ -65,7 +65,7 @@ smoke-arm:
 lint:
 	cargo fmt --check
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
-	cargo clippy -p nsos-abi -p nsos-kcore -p nsos-link -p nsos-store -p nsos-contract -p nsos-tcpip -p nsos-ssh --all-targets -- -D warnings
+	cargo clippy -p nsos-abi -p nsos-kcore -p nsos-link -p nsos-store -p nsos-contract -p nsos-tcpip -p nsos-ssh -p nsos-genet --all-targets -- -D warnings
 	cargo clippy -p nsos-kernel --target x86_64-unknown-none -- -D warnings
 	cargo clippy -p nsos-kernel --target aarch64-unknown-none-softfloat -- -D warnings
 	RUSTFLAGS='$(CELL_RUSTFLAGS)' cargo clippy --target x86_64-unknown-none \
@@ -90,6 +90,7 @@ kani:
 	cargo kani -p nsos-store
 	cargo kani -p nsos-contract
 	cargo kani -p nsos-ssh
+	cargo kani -p nsos-genet
 
 clean:
 	cargo clean

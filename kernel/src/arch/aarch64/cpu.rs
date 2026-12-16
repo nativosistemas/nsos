@@ -56,6 +56,38 @@ pub fn speculation_barrier() {
     unsafe { asm!("dsb nsh", "isb", options(nostack, preserves_flags)) };
 }
 
+/// Barrera para hablar con un dispositivo que hace DMA sin coherencia de
+/// caché (la GENET de la Raspberry Pi 4): `dsb sy` espera a que terminen
+/// todos los accesos anteriores (a RAM y a registros), vistos por cualquier
+/// observador, el dispositivo incluido. Va antes de escribir un registro
+/// (los buffers ya están en memoria cuando el dispositivo los busca) y
+/// después de leer uno (nada se lee de los buffers antes que el índice que
+/// dice que están llenos).
+pub fn dma_barrier() {
+    // SAFETY: `dsb sy` solo ordena accesos; no cambia estado.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
+/// Limpia e invalida hasta el punto de coherencia las líneas de la caché de
+/// datos de `[addr, addr + len)` (por el HHDM) y espera a que termine. Así
+/// un marco que se va a usar sin caché (DMA no coherente) no tiene líneas
+/// sucias que, al desalojarse, pisen lo que escribió el dispositivo.
+pub fn dcache_clean_invalidate(addr: u64, len: u64) {
+    let ctr: u64;
+    // SAFETY: lectura de un registro de identificación, sin efectos.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4u64 << ((ctr >> 16) & 0xf);
+    let mut a = addr & !(line - 1);
+    while a < addr + len {
+        // SAFETY: `dc civac` escribe a memoria lo que la línea tenga sucio
+        // (los mismos bytes que ya ve el kernel) y la descarta; `a` está
+        // mapeada (HHDM de un marco del llamador).
+        unsafe { asm!("dc civac, {}", in(reg) a, options(nostack, preserves_flags)) };
+        a += line;
+    }
+    dma_barrier();
+}
+
 /// Contador virtual del generic timer.
 pub fn counter() -> u64 {
     // SAFETY: `isb` ordena la lectura del contador; no toca memoria.

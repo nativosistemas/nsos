@@ -175,6 +175,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cell-genet"
+version = "0.1.0"
+dependencies = [
+ "nsos-genet",
+ "nsos-link",
+ "nsos-rt",
+]
+
+[[package]]
 name = "cell-glotona"
 version = "0.1.0"
 dependencies = [
@@ -600,6 +609,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsos-genet"
+version = "0.1.0"
+
+[[package]]
 name = "nsos-kcore"
 version = "0.1.0"
 dependencies = [
@@ -614,6 +627,7 @@ dependencies = [
  "linked_list_allocator",
  "nsos-abi",
  "nsos-contract",
+ "nsos-genet",
  "nsos-kcore",
  "nsos-link",
 ]

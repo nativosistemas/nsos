@@ -17,8 +17,13 @@
 //! 3. **Acceso dentro de la ventana** ([`pio_offset`]): un acceso de una
 //!    cell a su rango de E/S cae entero dentro de ese rango y de la ventana
 //!    mapeada.
+//! 4. **Registros MMIO alineados y dentro** ([`mmio_offset`]): un acceso de
+//!    una cell a los registros de un dispositivo de plataforma (la Ethernet
+//!    GENET de la Raspberry Pi 4) cae entero en la región y está alineado a
+//!    su ancho (un acceso desalineado a memoria de dispositivo es una
+//!    excepción en el kernel).
 //!
-//! Las pruebas de Kani de este módulo demuestran las tres.
+//! Las pruebas de Kani de este módulo demuestran las cuatro.
 
 use crate::fdt::{read_cells, Fdt};
 
@@ -152,6 +157,62 @@ pub fn pio_offset(base: u64, len: u64, off: u64, width: u64, window_len: u64) ->
     base.checked_add(off)
 }
 
+/// Desplazamiento de un acceso de `width` bytes en `off` dentro de una
+/// región de registros MMIO de `len` bytes que se entregó a una cell.
+/// `None` si el ancho no es 1, 2 o 4, si el acceso no cae entero en la
+/// región o si no está alineado a su ancho.
+pub fn mmio_offset(len: u64, off: u64, width: u64) -> Option<u64> {
+    if !matches!(width, 1 | 2 | 4) || !off.is_multiple_of(width) {
+        return None;
+    }
+    (off.checked_add(width)? <= len).then_some(off)
+}
+
+/// Cómo se conecta el PHY a la MAC (`phy-mode` del device tree): qué lado
+/// agrega los retardos del reloj de RGMII.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhyMode {
+    /// `rgmii`: ninguno de los dos (los da el circuito).
+    Rgmii,
+    /// `rgmii-id`: el PHY, en los dos sentidos.
+    RgmiiId,
+    /// `rgmii-rxid`: el PHY, solo al recibir (la Raspberry Pi 4).
+    RgmiiRxid,
+    /// `rgmii-txid`: el PHY, solo al transmitir.
+    RgmiiTxid,
+}
+
+impl PhyMode {
+    /// Lee el valor de `phy-mode` (una cadena terminada en cero).
+    pub fn from_dt(v: &[u8]) -> Option<PhyMode> {
+        match v.split(|&c| c == 0).next()? {
+            b"rgmii" => Some(PhyMode::Rgmii),
+            b"rgmii-id" => Some(PhyMode::RgmiiId),
+            b"rgmii-rxid" => Some(PhyMode::RgmiiRxid),
+            b"rgmii-txid" => Some(PhyMode::RgmiiTxid),
+            _ => None,
+        }
+    }
+}
+
+/// Controlador Ethernet GENET v5 (`brcm,bcm2711-genet-v5`, la placa de red
+/// de la Raspberry Pi 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Genet {
+    /// Registros (64 KiB).
+    pub regs: Region,
+    /// INTID del GIC de su primera interrupción (la de la cola por defecto
+    /// y el enlace), si es una SPI.
+    pub irq: Option<u32>,
+    /// MAC que puso el firmware (`local-mac-address` o `mac-address`).
+    pub mac: Option<[u8; 6]>,
+    /// Dirección del PHY en el bus MDIO (`reg` del nodo de `phy-handle`;
+    /// 1, la de la Pi 4, si no está).
+    pub phy_addr: u8,
+    /// `phy-mode`, si es uno de los RGMII.
+    pub phy_mode: Option<PhyMode>,
+}
+
 /// Controlador PCI genérico con ECAM (`pci-host-ecam-generic`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PciHost {
@@ -254,6 +315,8 @@ pub struct Platform {
     pub rng_seed: [u8; 64],
     /// Cuántos bytes de `rng_seed` vinieron del firmware.
     pub rng_seed_len: usize,
+    /// Ethernet GENET de la Raspberry Pi 4.
+    pub genet: Option<Genet>,
 }
 
 /// Controladores GICv2 que entiende el kernel.
@@ -274,6 +337,7 @@ impl Platform {
             rng: None,
             rng_seed: [0; 64],
             rng_seed_len: 0,
+            genet: None,
         };
         let region = |r: (u64, u64)| Region {
             base: r.0,
@@ -329,8 +393,48 @@ impl Platform {
             p.rng_seed[..n].copy_from_slice(&seed[..n]);
             p.rng_seed_len = n;
         }
+        p.genet = genet(fdt, gic.as_ref());
         p
     }
+}
+
+/// Compatibles de la GENET v5 que entiende el driver.
+const GENET_COMPATIBLE: [&str; 2] = ["brcm,bcm2711-genet-v5", "brcm,genet-v5"];
+
+/// La GENET habilitada, si hay.
+fn genet(fdt: &Fdt<'_>, gic: Option<&crate::fdt::Node<'_>>) -> Option<Genet> {
+    let node = fdt
+        .nodes()
+        .find(|n| GENET_COMPATIBLE.iter().any(|c| n.is_compatible(c)) && enabled(n))?;
+    let (base, len) = node.reg(0)?;
+    // La primera interrupción, si va al GIC como SPI (tres celdas: tipo,
+    // número, flags; tipo 0 es SPI). El padre de interrupciones de la
+    // GENET en la Pi 4 es el GIC de la raíz.
+    let irq = gic
+        .and_then(|g| (prop_u32(g, b"#interrupt-cells")? == 3).then_some(()))
+        .and_then(|_| {
+            let v = node.prop(b"interrupts")?;
+            let kind = read_cells(v, 1)?;
+            let spi = read_cells(v.get(4..)?, 1)?;
+            (kind == 0 && spi <= 987).then_some(32 + spi as u32)
+        });
+    let mac = node
+        .prop(b"local-mac-address")
+        .or_else(|| node.prop(b"mac-address"))
+        .and_then(|v| <[u8; 6]>::try_from(v).ok())
+        .filter(|m| m != &[0; 6]);
+    let phy_addr = prop_u32(&node, b"phy-handle")
+        .and_then(|ph| fdt.nodes().find(|n| prop_u32(n, b"phandle") == Some(ph)))
+        .and_then(|phy| read_cells(phy.prop(b"reg")?, 1))
+        .filter(|&a| a < 32)
+        .unwrap_or(1) as u8;
+    Some(Genet {
+        regs: Region { base, len },
+        irq,
+        mac,
+        phy_addr,
+        phy_mode: node.prop(b"phy-mode").and_then(PhyMode::from_dt),
+    })
 }
 
 /// ¿Está habilitado el nodo? (Sin `status`, o `okay`.)
@@ -607,6 +711,94 @@ mod tests {
         assert_eq!(pio_offset(0xfffe, 0x40, 0, 4, 0x1_0000), None);
         assert_eq!(pio_offset(0x1000, 0x40, 0, 8, 0x1_0000), None);
     }
+
+    /// La Ethernet de una Raspberry Pi 4 (como la describe el firmware UEFI
+    /// de pftf): registros traducidos por los `ranges` del bus `scb`, la
+    /// SPI 157, la MAC del firmware y el PHY 1 por `phy-handle`.
+    #[test]
+    fn pi4_genet() {
+        use crate::fdt::tests::Builder;
+        let tree = |status: &[u8], mac: &[u8], phy: u32| {
+            Builder::new()
+                .begin("")
+                .cells("#address-cells", &[2])
+                .cells("#size-cells", &[1])
+                .begin("interrupt-controller@40041000")
+                .prop("compatible", b"arm,gic-400\0")
+                .cells("#interrupt-cells", &[3])
+                .cells("reg", &[0, 0xff84_1000, 0x1000, 0, 0xff84_2000, 0x2000])
+                .end()
+                .begin("scb")
+                .cells("#address-cells", &[2])
+                .cells("#size-cells", &[1])
+                .cells("ranges", &[0, 0x7c00_0000, 0, 0xfc00_0000, 0x0380_0000])
+                .begin("ethernet@7d580000")
+                .prop("compatible", b"brcm,bcm2711-genet-v5\0")
+                .cells("reg", &[0, 0x7d58_0000, 0x1_0000])
+                .cells("interrupts", &[0, 157, 4, 0, 158, 4])
+                .prop("local-mac-address", mac)
+                .prop("phy-mode", b"rgmii-rxid\0")
+                .cells("phy-handle", &[7])
+                .prop("status", status)
+                .begin("mdio@e14")
+                .prop("compatible", b"brcm,genet-mdio-v5\0")
+                .cells("#address-cells", &[1])
+                .cells("#size-cells", &[0])
+                .begin("ethernet-phy@1")
+                .cells("reg", &[phy])
+                .cells("phandle", &[7])
+                .end()
+                .end()
+                .end()
+                .end()
+                .end()
+                .build()
+        };
+        let mac = [0xdc, 0xa6, 0x32, 0x01, 0x02, 0x03];
+        let b = tree(b"okay\0", &mac, 1);
+        let g = Platform::from_fdt(&Fdt::new(&b).unwrap()).genet.unwrap();
+        assert_eq!(
+            g.regs,
+            Region {
+                base: 0xfd58_0000,
+                len: 0x1_0000
+            }
+        );
+        assert_eq!(g.irq, Some(32 + 157));
+        assert_eq!(g.mac, Some(mac));
+        assert_eq!(g.phy_addr, 1);
+        assert_eq!(g.phy_mode, Some(PhyMode::RgmiiRxid));
+        let ram = [Region {
+            base: 0,
+            len: 0xfc00_0000,
+        }];
+        assert!(mmio_allowed(g.regs, &ram));
+        // Otro PHY; una MAC en cero o de otro largo no cuenta.
+        let b = tree(b"okay\0", &[0; 6], 3);
+        let g = Platform::from_fdt(&Fdt::new(&b).unwrap()).genet.unwrap();
+        assert_eq!((g.mac, g.phy_addr), (None, 3));
+        let b = tree(b"okay\0", &mac[..4], 40);
+        let g = Platform::from_fdt(&Fdt::new(&b).unwrap()).genet.unwrap();
+        assert_eq!((g.mac, g.phy_addr), (None, 1));
+        // Deshabilitada: no hay.
+        let b = tree(b"disabled\0", &mac, 1);
+        assert_eq!(Platform::from_fdt(&Fdt::new(&b).unwrap()).genet, None);
+        // En QEMU no hay.
+        let b = include_bytes!("../tests/data/qemu-virt.dtb");
+        assert_eq!(Platform::from_fdt(&Fdt::new(b).unwrap()).genet, None);
+        assert_eq!(PhyMode::from_dt(b"sgmii\0"), None);
+        assert_eq!(PhyMode::from_dt(b"rgmii\0"), Some(PhyMode::Rgmii));
+    }
+
+    #[test]
+    fn mmio_offsets() {
+        assert_eq!(mmio_offset(0x1_0000, 0xfffc, 4), Some(0xfffc));
+        assert_eq!(mmio_offset(0x1_0000, 0xfffe, 4), None); // desalineado
+        assert_eq!(mmio_offset(0x1_0000, 0x1_0000, 4), None); // afuera
+        assert_eq!(mmio_offset(0x1_0000, 0xffff, 1), Some(0xffff));
+        assert_eq!(mmio_offset(0x1_0000, 0, 8), None);
+        assert_eq!(mmio_offset(0x1_0000, u64::MAX - 1, 2), None);
+    }
 }
 
 #[cfg(kani)]
@@ -718,6 +910,17 @@ mod proofs {
         if let Some(at) = pio_offset(base, len, off, width, wlen) {
             assert!(at >= base && at + width <= base + len);
             assert!(at + width <= wlen);
+        }
+    }
+
+    /// Un acceso que acepta `mmio_offset` cae entero en la región y está
+    /// alineado a su ancho (1, 2 o 4 bytes).
+    #[kani::proof]
+    fn mmio_access_in_range() {
+        let (len, off, width): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        if let Some(at) = mmio_offset(len, off, width) {
+            assert!(at == off && matches!(width, 1 | 2 | 4));
+            assert!(at % width == 0 && at + width <= len);
         }
     }
 

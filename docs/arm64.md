@@ -40,7 +40,9 @@ ARCH=aarch64 tools/migrate-test.sh  # solo la migración entre dos QEMU
 
 La lógica genérica (`cell`, `syscall`, `sched`, `usercopy`, `mm`, `ktest`,
 `pci`) es la misma, y las cells driver (`virtcon`, `virtnet`, `virtblk`) no
-cambian: hablan virtio legacy por puertos de E/S como en x86_64. Cada arquitectura ofrece la interfaz descrita en
+cambian: hablan virtio legacy por puertos de E/S como en x86_64. Solo ARM64
+tiene `genet`, la Ethernet de la Raspberry Pi 4, que usa registros de
+memoria con la misma capacidad `IoPorts` ([red.md](red.md)). Cada arquitectura ofrece la interfaz descrita en
 `kernel/src/arch/mod.rs`.
 
 ## Tablas de páginas y verificación

@@ -1,6 +1,7 @@
 # Red: TCP/IP en una cell
 
-nsos habla TCP/IPv4 desde la cell `red`, sobre el driver `virtnet`. Toma
+nsos habla TCP/IPv4 desde la cell `red`, sobre el driver `virtnet` (QEMU)
+o `genet` (la Ethernet de la Raspberry Pi 4). Toma
 la dirección por DHCP y resuelve nombres por DNS. Encima corre SSH
 ([ssh.md](ssh.md)).
 
@@ -22,7 +23,8 @@ servidor de nombres: 10.0.2.3 (DHCP)
 | Pieza | Qué hace |
 |---|---|
 | `virtnet` | Driver virtio-net en user-space. Con el flujo `eth` pasa tramas Ethernet crudas, de hasta 1514 bytes, en pedazos que entran en un mensaje. |
-| `red` | La pila TCP/IP (`crates/tcpip`, sobre [smoltcp](https://github.com/smoltcp-rs/smoltcp)), sin heap, con los clientes DHCP y DNS de smoltcp. Es la única cell con el canal de `virtnet`. |
+| `genet` | Driver de la Ethernet de la Raspberry Pi 4 (GENET v5 con el PHY BCM54213PE), en user-space. El mismo flujo `eth` que `virtnet`; la lógica está en `crates/genet` y la cell solo le da los registros, la memoria de DMA y la interrupción. Ver abajo. |
+| `red` | La pila TCP/IP (`crates/tcpip`, sobre [smoltcp](https://github.com/smoltcp-rs/smoltcp)), sin heap, con los clientes DHCP y DNS de smoltcp. Es la única cell con el canal del driver. |
 | `tcp` | Contrato para pedirle cosas a `red`, de a una: `Connect` → `Connected` (con el canal de la conexión) o `Refused`; `Resolve` (un nombre) → `Resolved` (la dirección) o `Unresolved`. |
 | `tcp_data` | Una conexión: flujo con `Send` y `Recv`. Cerrar el canal cierra la conexión. |
 
@@ -114,6 +116,41 @@ al azar: la semilla de la pila sale de la syscall `random`. Lo mismo vale
 para los números de secuencia de TCP y el identificador de DHCP. Antes la
 semilla era siempre cero.
 
+## La Ethernet de la Raspberry Pi 4 (GENET)
+
+La Pi 4 no tiene PCIe genérico ni virtio: su Ethernet es una GENET v5 de
+Broadcom, en los registros de `0xfd580000`, con el PHY BCM54213PE por MDIO.
+El kernel la encuentra en el device tree (`brcm,bcm2711-genet-v5`: registros,
+interrupción, MAC del firmware, dirección del PHY y modo RGMII) y, si no hay
+virtio-net, arranca `genet` en vez de `virtnet`, con:
+
+| Capacidad | Qué es |
+|---|---|
+| 1 | Los registros de la GENET (64 KiB de MMIO), con `ioport_read` e `ioport_write` de 32 bits. |
+| 2 | 96 KiB (más una página) de memoria de DMA, mapeada sin caché, debajo de `0xFC000000` (la GENET no llega más arriba). |
+| 3 | El canal `eth` con `red`. |
+| 4 | La configuración (MAC del firmware, dirección y modo del PHY), de solo lectura. |
+| 5 | La interrupción (SPI 157), si el kernel la pudo tomar; si no, el driver consulta la placa cada milisegundo. |
+
+El driver (`crates/genet`, sin `unsafe`) sigue a los de Linux, U-Boot y
+NetBSD: para el DMA y reinicia la MAC, programa la MAC y el filtro (solo
+broadcast y la propia), arma una cola de 32 descriptores de recepción y una
+de 16 de transmisión (búferes de 2 KiB) y negocia con el PHY (10, 100 y
+1000 Mbit/s). Cada segundo mira el enlace y ajusta la velocidad de la MAC.
+La MAC sale del device tree, si no de la que dejó el firmware en la placa y,
+si no, al azar (administrada localmente).
+
+La Pi 4 no tiene IOMMU: una cell que maneja la GENET podría apuntar el DMA a
+cualquier lugar de la memoria. Por eso el kernel revisa cada escritura de la
+cell a los registros (`kcore::dmaguard`): una dirección de descriptor solo si
+cae dentro de su memoria de DMA (y la parte alta en 0), y el tamaño de los
+búferes solo hasta 2 KiB. Ver [amenazas.md](amenazas.md), punto 2.
+
+QEMU no emula la GENET (hay parches para eso, sin integrar), así que el
+driver se prueba contra un modelo de sus registros (`crates/genet/src/sim.rs`)
+y la guardia del DMA en el kernel con una prueba propia. Cómo probarlo en la
+placa: [raspberry-pi.md](raspberry-pi.md), paso 5.
+
 ## Límites
 
 * DHCP y DNS sin autenticar: quien esté en la misma red puede dar una
@@ -128,7 +165,8 @@ semilla era siempre cero.
   ([ssh.md](ssh.md)).
 * `red` ve todo el tráfico de sus clientes: es de confianza para ellos (no
   para el resto del sistema).
-* En la Raspberry Pi 4 todavía no hay red: falta el driver de su Ethernet.
+* El driver de la Raspberry Pi 4 (`genet`) todavía no se probó en la placa
+  (ver abajo).
 
 ## Pruebas
 
@@ -144,6 +182,16 @@ semilla era siempre cero.
   saliente, un puerto escuchando, el cliente DHCP o una consulta de DNS en
   curso) y `frag` (pedazos perdidos con tramas de tamaño real).
 * Kani: `frag::lossy_any` y `frag::roundtrip_any`.
+* `crates/genet` (en el host): el driver contra un modelo de la GENET y del
+  PHY (`sim.rs`) que hace DMA de verdad sobre la memoria de la prueba:
+  inicialización, MAC del firmware, velocidades y half duplex, enlace
+  caído, transmisión con relleno y vuelta de la cola, cola llena, recepción
+  con el filtro de MAC y el relleno de 2 bytes, descriptores con error,
+  índices imposibles de la placa, reinicio con tráfico y un PHY que no
+  contesta. Kani: `rx_frame_any`, `ring_any` y `config_any`.
+* La guardia del DMA: pruebas en el host (`kcore::dmaguard`), Kani
+  (`guard_any`, `every_descriptor_addr`, `mmio_access_in_range`) y la prueba
+  del kernel `mmio: accesos alineados y la guardia del DMA de la GENET`.
 * `tools/terminal-test.py` (en `make smoke` y `make smoke-arm`): QEMU con red
   de usuario; `red` toma 10.0.2.15/24 por DHCP; un servidor en el host que
   contesta `eco: <línea>` y 600 bytes más (varios segmentos), y la consola

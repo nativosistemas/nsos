@@ -203,6 +203,16 @@ pub fn speculation_barrier() {
     unsafe { asm!("lfence", options(nostack, preserves_flags)) };
 }
 
+/// Barrera para el DMA de un dispositivo (ver la de ARM64). En x86_64 el
+/// DMA es coherente con la caché y los accesos sin caché no se reordenan:
+/// no hace falta nada.
+#[allow(dead_code)]
+pub fn dma_barrier() {}
+
+/// Limpia e invalida la caché de un rango (ver la de ARM64). En x86_64 el
+/// DMA es coherente con la caché: no hace falta nada.
+pub fn dcache_clean_invalidate(_addr: u64, _len: u64) {}
+
 /// Invalida la entrada TLB de una dirección.
 pub fn invlpg(addr: u64) {
     // SAFETY: invalidar TLB nunca rompe invariantes (solo cuesta rendimiento).

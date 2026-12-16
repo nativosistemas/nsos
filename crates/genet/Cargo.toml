@@ -1,0 +1,11 @@
+[package]
+name = "nsos-genet"
+description = "Driver de la Ethernet GENET v5 de la Raspberry Pi 4 (sin unsafe, testeable en el host contra un modelo de registros)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+# `cfg(kani)`: pruebas de Kani (ver verification/kani.md).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

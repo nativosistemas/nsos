@@ -1,0 +1,17 @@
+[package]
+name = "cell-genet"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "genet"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+nsos-rt = { path = "../rt" }
+nsos-link = { path = "../../crates/link" }
+nsos-genet = { path = "../../crates/genet" }
