@@ -17,6 +17,8 @@ use nsos_kcore::platform::{mmio_allowed, Platform, Region};
 const MAX_DTB: usize = 2 << 20;
 /// Regiones del mapa de memoria que se comparan (más: todo MMIO se rechaza).
 const MAX_RAM: usize = 256;
+/// Lo mínimo que tiene que medir la región de registros de la GENET.
+const GENET_MIN_LEN: u64 = 0x6000;
 
 static PLATFORM: IrqSpinLock<Option<Platform>> = IrqSpinLock::new(None);
 
@@ -93,6 +95,11 @@ pub fn discover(memmap: &Memmap) {
     }
     p.smmu = p.smmu.filter(|s| ok(Some(s.regs), "el SMMU").is_some());
     p.rng = ok(p.rng, "el generador RNG200");
+    // La GENET: sus registros fuera de la RAM y enteros (el driver usa
+    // hasta 0x5050).
+    p.genet = p
+        .genet
+        .filter(|g| g.regs.len >= GENET_MIN_LEN && ok(Some(g.regs), "la Ethernet GENET").is_some());
     *PLATFORM.lock() = Some(p);
 }
 
@@ -108,4 +115,13 @@ pub fn report() {
         if p.pci.is_some() { "sí" } else { "no" },
         p.rng_seed_len
     );
+    if let Some(g) = p.genet {
+        crate::kprintln!(
+            "dt: Ethernet GENET en {:#x}, IRQ {:?}, PHY {}, MAC del firmware {}",
+            g.regs.base,
+            g.irq,
+            g.phy_addr,
+            if g.mac.is_some() { "sí" } else { "no" }
+        );
+    }
 }

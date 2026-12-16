@@ -35,8 +35,9 @@ En orden de prioridad según el [modelo de amenazas](amenazas.md). El detalle
 de lo ya hecho está en el [historial](historial.md).
 
 1. Raspberry Pi 4: probar en la placa (guía en
-   [`raspberry-pi.md`](raspberry-pi.md)) y, después, el PCIe de la Pi (USB) y
-   la Ethernet (GENET). La Pi 5 después.
+   [`raspberry-pi.md`](raspberry-pi.md)), también la Ethernet (el driver
+   `genet` ya está, ver [red.md](red.md), pero solo se probó contra un modelo
+   de la placa) y, después, el PCIe de la Pi (USB). La Pi 5 después.
 2. Red: SSH desde la consola ([ssh.md](ssh.md)), DHCP y DNS
    ([red.md](red.md)) y las claves de los servidores (`known_hosts`, en el
    almacén) ya andan. Sigue lo que queda abierto en el punto 18 del

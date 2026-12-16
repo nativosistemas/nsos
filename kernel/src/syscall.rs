@@ -436,19 +436,79 @@ fn ioport(cell: &Cell, h: CapHandle, off: u64, width: u64, value: Option<u64>) -
     } else {
         Rights::READ
     };
-    let (base, len) = match cell.cspace.lock().get_with(h, need)? {
+    let range = match cell.cspace.lock().get_with(h, need)? {
         Cap {
             object: KObject::IoPorts(r),
             ..
-        } => (r.base as u64, r.len as u64),
+        } => r.clone(),
         _ => return Err(Error::WrongType),
     };
-    if !matches!(width, 1 | 2 | 4) || off.checked_add(width).is_none_or(|e| e > len) {
-        return Err(Error::InvalidArgs);
+    range_access(&range, off, width, value)
+}
+
+/// Un acceso de un driver a sus registros (puertos o MMIO), con las
+/// comprobaciones de rango, alineación y la guardia del DMA.
+pub(crate) fn range_access(
+    range: &crate::cell::PortRange,
+    off: u64,
+    width: u64,
+    value: Option<u64>,
+) -> SysResult<u64> {
+    match *range {
+        crate::cell::PortRange::Pio { base, len } => {
+            let len = len as u64;
+            if !matches!(width, 1 | 2 | 4) || off.checked_add(width).is_none_or(|e| e > len) {
+                return Err(Error::InvalidArgs);
+            }
+            // Spectre v1: ningún acceso, ni especulativo, a un puerto fuera
+            // del rango.
+            crate::arch::cpu::speculation_barrier();
+            port_access(base as u64, len, off, width, value)
+        }
+        crate::cell::PortRange::Mmio { virt, len, dma } => {
+            let at =
+                nsos_kcore::platform::mmio_offset(len, off, width).ok_or(Error::InvalidArgs)?;
+            if let (Some(v), Some((base, size))) = (value, dma) {
+                if !nsos_kcore::dmaguard::write_ok(at, width, v as u32, base, size) {
+                    return Err(Error::AccessDenied);
+                }
+            }
+            crate::arch::cpu::speculation_barrier();
+            Ok(mmio_access(virt, at, width, value))
+        }
     }
-    // Spectre v1: ningún acceso, ni especulativo, a un puerto fuera del rango.
-    crate::arch::cpu::speculation_barrier();
-    port_access(base, len, off, width, value)
+}
+
+/// Lee o escribe un registro MMIO ya validado (`mmio_offset`: alineado y
+/// dentro de la región), con la barrera de DMA antes de escribir y después
+/// de leer.
+fn mmio_access(virt: u64, at: u64, width: u64, value: Option<u64>) -> u64 {
+    let p = virt + at;
+    // SAFETY: el kernel mapeó la región sin caché en `virt` (`mm::map_mmio`),
+    // la validó fuera de la RAM al arrancar (`mmio_allowed`) y se la entregó
+    // a esta cell; `at + width <= len` y `at` está alineado a `width`.
+    unsafe {
+        match value {
+            None => {
+                let v = match width {
+                    1 => core::ptr::read_volatile(p as *const u8) as u64,
+                    2 => core::ptr::read_volatile(p as *const u16) as u64,
+                    _ => core::ptr::read_volatile(p as *const u32) as u64,
+                };
+                crate::arch::cpu::dma_barrier();
+                v
+            }
+            Some(v) => {
+                crate::arch::cpu::dma_barrier();
+                match width {
+                    1 => core::ptr::write_volatile(p as *mut u8, v as u8),
+                    2 => core::ptr::write_volatile(p as *mut u16, v as u16),
+                    _ => core::ptr::write_volatile(p as *mut u32, v as u32),
+                }
+                0
+            }
+        }
+    }
 }
 
 /// Lee o escribe un puerto de E/S ya validado.

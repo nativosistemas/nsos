@@ -234,7 +234,7 @@ como violación. Ningún cliente del sistema lo mandaba.
 | `console` | `hola` ↔ `virtcon` | `Ready: Write → Writing`; `Writing: Written → Ready` | 1 |
 | `block` | `almacen` ↔ `virtblk` | `Ready: Info → Asking`, `Read`/`Write`/`Flush → Busy`; `Asking: Geometry → Ready`; `Busy: Done → Ready` | 1 |
 | `net` (flujo) | `enlace` ↔ `virtnet` | `Open: Send → Open` (cliente), `Recv → Open` (servidor) | sin cota |
-| `eth` (flujo) | `red` ↔ `virtnet` | `Open: Tx → Open` (cliente), `Rx → Open`, `Mac → Open` (servidor) | sin cota; tramas en pedazos, el driver manda sin esperar |
+| `eth` (flujo) | `red` ↔ `virtnet` o `genet` | `Open: Tx → Open` (cliente), `Rx → Open`, `Mac → Open` (servidor) | sin cota; tramas en pedazos, el driver manda sin esperar |
 | `tcp` | un cliente ↔ `red` | `Ready: Connect → Connecting, Resolve → Resolving, Info → Asking`; `Connecting: Connected → Ready, Refused → Ready`; `Resolving: Resolved → Ready, Unresolved → Ready`; `Asking: Config → Ready` | 1 |
 | `tcp_data` (flujo) | un cliente ↔ `red` (una conexión) | `Open: Send → Open` (cliente), `Recv → Open` (servidor) | sin cota; `red` manda sin esperar y sin perder (TCP frena al otro lado) |
 | `hostkey` | `ssh` ↔ `consola` | `Ready: Check → Checking`; `Checking: Accept → Ready, Reject → Ready` | 1; la consola decide si confía en la clave del servidor ([ssh.md](ssh.md)) |

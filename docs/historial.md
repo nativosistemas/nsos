@@ -979,3 +979,27 @@ interrupciones del núcleo hasta 75 ms en ARM64.
   en ARM64 emulado, y las interrupciones apagadas por un lock, a menos de
   2,5 ms. Las tenencias largas que quedan se sueltan al ceder el lock en
   el scheduler.
+
+## La Ethernet de la Raspberry Pi 4: el driver `genet` (hecho, sin probar en la placa)
+
+Primer paso del hito de la Raspberry Pi 4. La Pi 4 no tiene PCIe genérico
+ni virtio, así que su red necesita un driver para la GENET v5 de Broadcom
+(con el PHY BCM54213PE). Detalle en [red.md](red.md).
+
+* El kernel encuentra la GENET en el device tree (`platform::genet`, con
+  tests sobre el árbol de la Pi 4) y, sin virtio-net, arranca la cell
+  `genet` con los registros, 96 KiB de memoria de DMA sin caché debajo de
+  `0xFC000000`, la configuración y la interrupción, y `red` encima como
+  siempre.
+* `IoPorts` puede ser un rango de registros de memoria: la cell los lee y
+  escribe con `ioport_read`/`ioport_write` (alineados, de 1, 2 o 4 bytes;
+  Kani `mmio_access_in_range`), y el kernel hace el acceso con barreras.
+* Sin IOMMU en la Pi, el kernel revisa cada escritura de la cell a la
+  placa: los descriptores solo apuntan a su memoria de DMA y los búferes
+  miden hasta 2 KiB (`kcore::dmaguard`, Kani `guard_any` y
+  `every_descriptor_addr`, ktest). La memoria de DMA no se libera nunca.
+* La lógica del driver está en `crates/genet` (sin `unsafe`) y se prueba en
+  el host contra un modelo de la placa y del PHY; Kani: `rx_frame_any`,
+  `ring_any`, `config_any`.
+* QEMU no emula la GENET, así que lo que falta es la prueba en la placa
+  ([raspberry-pi.md](raspberry-pi.md), paso 5).

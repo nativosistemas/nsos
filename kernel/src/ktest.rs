@@ -43,6 +43,10 @@ const TESTS: &[Test] = &[
         "smp: un hilo sin el lock grande no lo retoma al volver de una interrupción",
         unlocked_stays_free,
     ),
+    (
+        "mmio: accesos alineados y la guardia del DMA de la GENET",
+        mmio_guard,
+    ),
     ("ipc: extremo en su propia cola se libera", ipc_self_loop),
     ("ipc: ciclo de dos canales se libera", ipc_two_cycle),
     ("ipc: extremo alcanzable no se libera", ipc_reachable_kept),
@@ -123,6 +127,74 @@ fn waitlist_charged() -> Result<(), &'static str> {
     }
     drop(l);
     check(root.kmem_avail() == before, "no volvió todo")
+}
+
+/// Una capacidad de registros MMIO (como la de la GENET) solo deja hacer
+/// accesos alineados dentro de la región, y la guardia rechaza que un
+/// descriptor apunte fuera de la ventana de DMA (también con una escritura
+/// parcial). La "placa" es un marco de RAM del kernel: solo importa el
+/// camino de la syscall.
+fn mmio_guard() -> Result<(), &'static str> {
+    use crate::cell::{MemObj, PortRange};
+    use crate::syscall::range_access;
+    use nsos_abi::Error;
+    let regs = MemObj::new(8, crate::quota::root()).ok_or("sin memoria")?;
+    let virt = mm::phys_to_virt(regs.phys);
+    let (win, size) = (0x3000_0000u64, 25 * 4096u64);
+    let r = PortRange::Mmio {
+        virt,
+        len: 0x8000,
+        dma: Some((win, size)),
+    };
+    let read = |off| range_access(&r, off, 4, None);
+    check(
+        range_access(&r, 0x808, 4, Some(0x1234)) == Ok(0),
+        "escritura común",
+    )?;
+    check(read(0x808) == Ok(0x1234), "no se leyó lo escrito")?;
+    check(
+        range_access(&r, 0x80a, 4, None) == Err(Error::InvalidArgs),
+        "aceptó un acceso desalineado",
+    )?;
+    check(
+        range_access(&r, 0x7ffc, 8, None) == Err(Error::InvalidArgs)
+            && read(0x8000) == Err(Error::InvalidArgs),
+        "aceptó un acceso fuera de la región",
+    )?;
+    // `ADDR_LO` del descriptor 3 de recepción.
+    let addr = 0x2000 + 3 * 12 + 4;
+    check(
+        range_access(&r, addr, 4, Some(win + 4096)) == Ok(0) && read(addr) == Ok(win + 4096),
+        "rechazó un buffer de la ventana",
+    )?;
+    for (width, v) in [(4, 0x1000u64), (4, win + size - 4095), (2, 0x1000)] {
+        check(
+            range_access(&r, addr, width, Some(v)) == Err(Error::AccessDenied),
+            "dejó apuntar un descriptor fuera de la ventana",
+        )?;
+    }
+    check(
+        read(addr) == Ok(win + 4096),
+        "una escritura rechazada cambió el registro",
+    )?;
+    check(
+        range_access(&r, addr + 4, 4, Some(1)) == Err(Error::AccessDenied),
+        "aceptó la parte alta de una dirección",
+    )?;
+    check(
+        range_access(&r, 0x3010, 4, Some(0xffff)) == Err(Error::AccessDenied),
+        "aceptó un buffer de cola más grande",
+    )?;
+    // Sin guardia (otro dispositivo), la misma escritura pasa.
+    let free = PortRange::Mmio {
+        virt,
+        len: 0x8000,
+        dma: None,
+    };
+    check(
+        range_access(&free, addr, 4, Some(0x1000)) == Ok(0),
+        "sin guardia, rechazó",
+    )
 }
 
 /// Con fuentes, el generador está instanciado y dos pedidos dan bytes
@@ -859,7 +931,7 @@ pub fn run_migration(origin: bool) -> bool {
         dev.enable_io_and_dma();
         kprintln!("pci: virtio-net en puertos {:#x}+{:#x}", base, len);
         let ports = Cap {
-            object: KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange { base, len })),
+            object: KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange::Pio { base, len })),
             rights: cell::PORT_RIGHTS,
         };
         let dma = |pages| {

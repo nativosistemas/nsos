@@ -22,3 +22,6 @@ nsos-contract = { path = "../crates/contract" }
 # HMAC para la semilla del nonce del enlace (ver `arch::aarch64::nonce_seed`).
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 nsos-link = { path = "../crates/link" }
+# Configuración que el kernel le pasa a la cell `genet` (`Config::encode`) y
+# el tamaño de su memoria de DMA.
+nsos-genet = { path = "../crates/genet" }

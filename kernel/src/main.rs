@@ -366,7 +366,7 @@ pub fn boot_store(
         rights: cell::ENDPOINT_RIGHTS,
     };
     let ports = Cap {
-        object: cell::KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange { base, len })),
+        object: cell::KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange::Pio { base, len })),
         rights: cell::PORT_RIGHTS,
     };
     let ring = dev.dma_obj(5).ok_or("sin memoria contigua para DMA")?;
@@ -413,50 +413,70 @@ fn net_config() -> [u8; nsos_abi::netcfg::SIZE] {
     cfg.encode()
 }
 
-/// Si hay una placa virtio-net, arranca su driver (`virtnet`, tramas
-/// crudas: flujo `eth`) y la cell `red` (TCP/IP), y devuelve el extremo del
-/// cliente de su canal de pedidos (`tcp`). Sin placa, `None`.
+/// Si hay una placa de red, arranca su driver (`virtnet` para virtio-net, o
+/// `genet` para la Ethernet de la Raspberry Pi 4; tramas crudas: flujo
+/// `eth`) y la cell `red` (TCP/IP), y devuelve el extremo del cliente de su
+/// canal de pedidos (`tcp`). Sin placa, `None`.
 fn boot_network() -> Result<Option<alloc::sync::Arc<cell::Endpoint>>, &'static str> {
     use nsos_contract::protocols::{eth, tcp};
     use nsos_kcore::cspace::Cap;
-    let Some(dev) = pci::find(VIRTIO_NET.0, VIRTIO_NET.1) else {
+    let virtio = pci::find(VIRTIO_NET.0, VIRTIO_NET.1);
+    #[cfg(target_arch = "aarch64")]
+    let genet = arch::platform::get().genet.filter(|_| virtio.is_none());
+    #[cfg(not(target_arch = "aarch64"))]
+    let genet: Option<()> = None;
+    if virtio.is_none() && genet.is_none() {
         return Ok(None);
-    };
-    let (base, len) = dev.io_bar(0).ok_or("virtio-net sin BAR0 de E/S")?;
-    dev.enable_io_and_dma();
+    }
     let chan = |e| Cap {
         object: cell::KObject::Channel(e),
         rights: cell::ENDPOINT_RIGHTS,
     };
-    let dma = |pages| {
-        dev.dma_obj(pages)
-            .map(|m| Cap {
-                object: cell::KObject::Memory(m),
-                rights: cell::DMA_RIGHTS,
-            })
-            .ok_or("sin memoria contigua para DMA")
-    };
-    let ports = Cap {
-        object: cell::KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange { base, len })),
-        rights: cell::PORT_RIGHTS,
-    };
     let (eth_drv, eth_red) = cell::channel_create(eth::ID);
     let (tcp_red, tcp_user) = cell::channel_create(tcp::ID);
+    let report = |e: cell::SpawnError| {
+        kprintln!("cell::spawn: {:?}", e);
+        "la red no arrancó"
+    };
+    match (virtio, genet) {
+        (Some(dev), _) => {
+            let (base, len) = dev.io_bar(0).ok_or("virtio-net sin BAR0 de E/S")?;
+            dev.enable_io_and_dma();
+            let dma = |pages| {
+                dev.dma_obj(pages)
+                    .map(|m| Cap {
+                        object: cell::KObject::Memory(m),
+                        rights: cell::DMA_RIGHTS,
+                    })
+                    .ok_or("sin memoria contigua para DMA")
+            };
+            let ports = Cap {
+                object: cell::KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange::Pio {
+                    base,
+                    len,
+                })),
+                rights: cell::PORT_RIGHTS,
+            };
+            let virtnet = module("virtnet").ok_or("falta el módulo virtnet")?;
+            let mut caps = alloc::vec![ports, dma(8)?, dma(5)?, chan(eth_drv)];
+            caps.extend(dev.irq_cap()); // slot 5, si la línea se pudo entregar
+            cell::spawn("virtnet", virtnet, caps).map_err(report)?;
+        }
+        #[cfg(target_arch = "aarch64")]
+        (None, Some(g)) => {
+            let caps = genet_caps(&g, chan(eth_drv))?;
+            let genet = module("genet").ok_or("falta el módulo genet")?;
+            cell::spawn("genet", genet, caps).map_err(report)?;
+        }
+        _ => unreachable!(),
+    }
     let config = Cap {
         object: cell::KObject::Memory(
             cell::MemObj::from_bytes(&net_config()).ok_or("sin memoria")?,
         ),
         rights: nsos_abi::Rights::READ,
     };
-    let virtnet = module("virtnet").ok_or("falta el módulo virtnet")?;
     let red = module("red").ok_or("falta el módulo red")?;
-    let mut caps = alloc::vec![ports, dma(8)?, dma(5)?, chan(eth_drv)];
-    caps.extend(dev.irq_cap()); // slot 5, si la línea se pudo entregar
-    let report = |e: cell::SpawnError| {
-        kprintln!("cell::spawn: {:?}", e);
-        "la red no arrancó"
-    };
-    cell::spawn("virtnet", virtnet, caps).map_err(report)?;
     cell::spawn(
         "red",
         red,
@@ -464,6 +484,73 @@ fn boot_network() -> Result<Option<alloc::sync::Arc<cell::Endpoint>>, &'static s
     )
     .map_err(report)?;
     Ok(Some(tcp_user))
+}
+
+/// Las capacidades de la cell `genet` (ver `cells/genet`): 1 sus registros
+/// (MMIO, con la guardia del DMA), 2 su memoria de DMA (sin caché), 3 el
+/// canal `eth`, 4 su configuración y 5 su interrupción, si se pudo
+/// entregar.
+///
+/// La Pi 4 no tiene IOMMU para la GENET: el kernel la confina con la
+/// guardia (`nsos_kcore::dmaguard`), que solo deja apuntar los descriptores
+/// a esta memoria. La memoria no se libera nunca, aunque la cell muera: el
+/// dispositivo podría seguir escribiendo en ella.
+#[cfg(target_arch = "aarch64")]
+fn genet_caps(
+    g: &nsos_kcore::platform::Genet,
+    eth: cell::KCap,
+) -> Result<alloc::vec::Vec<cell::KCap>, &'static str> {
+    use nsos_kcore::cspace::Cap;
+    use nsos_kcore::platform::PhyMode as DtMode;
+    // El tramo extra cubre lo que el DMA alcanza desde el último buffer
+    // (`dmaguard::DMA_REACH`).
+    let pages = nsos_genet::DMA_LEN.div_ceil(nsos_kcore::paging::PAGE_SIZE as usize) + 1;
+    let dma = cell::MemObj::new_uncached(pages, quota::root())
+        .ok_or("sin memoria para el DMA de la GENET")?;
+    if dma.phys + dma.size() > nsos_genet::DMA_LIMIT {
+        return Err("la memoria de DMA quedó fuera del alcance de la GENET");
+    }
+    core::mem::forget(dma.clone());
+    let len = g.regs.len.min(0x1_0000);
+    let regs = cell::PortRange::Mmio {
+        virt: mm::map_mmio(g.regs.base, len),
+        len,
+        dma: Some((dma.phys, dma.size())),
+    };
+    let config = nsos_genet::Config {
+        mac: g.mac,
+        phy_addr: g.phy_addr,
+        phy_mode: g.phy_mode.map(|m| match m {
+            DtMode::Rgmii => nsos_genet::PhyMode::Rgmii,
+            DtMode::RgmiiId => nsos_genet::PhyMode::RgmiiId,
+            DtMode::RgmiiRxid => nsos_genet::PhyMode::RgmiiRxid,
+            DtMode::RgmiiTxid => nsos_genet::PhyMode::RgmiiTxid,
+        }),
+    };
+    let config = cell::MemObj::from_bytes(&config.encode()).ok_or("sin memoria")?;
+    let mut caps = alloc::vec![
+        Cap {
+            object: cell::KObject::IoPorts(alloc::sync::Arc::new(regs)),
+            rights: cell::PORT_RIGHTS,
+        },
+        Cap {
+            object: cell::KObject::Memory(dma),
+            rights: cell::DMA_RIGHTS,
+        },
+        eth,
+        Cap {
+            object: cell::KObject::Memory(config),
+            rights: nsos_abi::Rights::READ,
+        },
+    ];
+    match g.irq.and_then(irq::claim) {
+        Some(line) => caps.push(Cap {
+            object: cell::KObject::Irq(line),
+            rights: cell::IRQ_RIGHTS,
+        }),
+        None => kprintln!("genet: sin interrupción; el driver consulta la placa cada tanto"),
+    }
+    Ok(caps)
 }
 
 /// Arranca `ping` y `pong` conectados por un canal, y la cell `intruso`.
@@ -606,7 +693,7 @@ fn boot_virtio_console(
         len
     );
     let ports = Cap {
-        object: cell::KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange { base, len })),
+        object: cell::KObject::IoPorts(alloc::sync::Arc::new(cell::PortRange::Pio { base, len })),
         rights: cell::PORT_RIGHTS,
     };
     let dma = |pages| {

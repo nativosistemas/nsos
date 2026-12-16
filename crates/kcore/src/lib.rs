@@ -15,6 +15,7 @@ pub mod acpi;
 pub mod asid;
 pub mod clock;
 pub mod cspace;
+pub mod dmaguard;
 pub mod drbg;
 pub mod elf;
 pub mod fdt;
