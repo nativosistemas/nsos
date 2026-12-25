@@ -316,15 +316,78 @@ def fillK (s : Sys) (a h k l : Nat) : Sys × String := Id.run do
     | .error e => return (s, s!"err {e.name} {i}")
   return (s, s!"ok {k}")
 
+/-- Las cells, sin canales, cada una con una CSpace de `limit` capacidades. -/
+def initSys (ncells limit : Nat) : Sys :=
+  { cells := List.replicate ncells (CSpace.new limit), queue := fun _ => [],
+    closed := fun _ => false, nextPair := 0, recvWaiters := fun _ => [],
+    sendWaiters := fun _ => [], blocked := fun _ => none, nextMsg := 0,
+    fate := fun _ => .unsent, contract := fun _ => 0 }
+
+/-- Operaciones de las trazas del IPC, como las hace el kernel. -/
+inductive IOp where
+  | create
+  | dup (h mask : Nat)
+  | drop (h : Nat)
+  | give (b h : Nat)
+  | send (h l : Nat) (hs : List Nat) (w : Bool)
+  | fill (h k l : Nat)
+  | recv (h : Nat) (w : Bool)
+  | info (h : Nat)
+
+def IOp.str : IOp → String
+  | .create => "create"
+  | .dup h m => s!"dup {h} {m}"
+  | .drop h => s!"drop {h}"
+  | .give b h => s!"give {b} {h}"
+  | .send h l hs w => s!"send {h} {l} {listStr toString hs} {if w then 1 else 0}"
+  | .fill h k l => s!"fill {h} {k} {l}"
+  | .recv h w => s!"recv {h} {if w then 1 else 0}"
+  | .info h => s!"info {h}"
+
+def okList : Except Err (List Nat) → List Nat
+  | .ok l => l
+  | .error _ => []
+
+/-- Ejecuta una operación de la cell `a`: el estado nuevo, qué cell recibió
+qué handles nuevos y el resultado como texto. -/
+def runIOp (s : Sys) (a : Nat) : IOp → Sys × (Nat × List Nat) × String
+  | .create =>
+    let (s', r) := stepR s a (.create 0)
+    (s', (a, okList r), errOr r (listStr toString))
+  | .dup h m =>
+    let (s', r) := stepR s a (.dup h m)
+    (s', (a, okList r), errOr r (listStr toString))
+  | .drop h =>
+    let (s', r) := stepR s a (.drop h)
+    (s', (a, []), errOr r (listStr toString))
+  | .give b h =>
+    let (s', r) := giveK s a b h
+    (s', (b, okList r), errOr r (listStr toString))
+  | .send h l hs w =>
+    let (s', r) := sendK s a h l hs w
+    (s', (a, []), errOr r (listStr toString))
+  | .fill h k l =>
+    let (s', r) := fillK s a h k l
+    (s', (a, []), r)
+  | .recv h w =>
+    let (s', r) := recvK s a h w
+    match r with
+    | .ok (l :: hs) => (s', (a, hs), s!"ok {l} {listStr toString hs}")
+    | .ok [] => (s', (a, []), "ok")
+    | .error e => (s', (a, []), s!"err {e.name}")
+  | .info h => (s, (a, []), infoK s a h)
+
+/-- Ejecuta y anota una operación. -/
+def emitOp (s : Sys) (ncells a : Nat) (op : IOp) : GenM (Sys × Nat × List Nat) := do
+  let (s', (who, hs), res) := runIOp s a op
+  emit s!"{a} {op.str} => {res} | {sysStr s' ncells}"
+  return (s', who, hs)
+
 /-- Un escenario: `ncells` cells con CSpaces de `limit` capacidades, sin
 canales, y `len` operaciones al azar. -/
 def ipcTrace (ncells limit len : Nat) : GenM Unit := do
   emit s!"I {ncells} {limit}"
-  let mut s : Sys :=
-    { cells := List.replicate ncells (CSpace.new limit), queue := fun _ => [],
-      closed := fun _ => false, nextPair := 0, recvWaiters := fun _ => [],
-      sendWaiters := fun _ => [], blocked := fun _ => none, nextMsg := 0,
-      fate := fun _ => .unsent, contract := fun _ => 0 }
+  let mut s := initSys ncells limit
   let mut pools : Array (Array Nat) := (List.replicate ncells (#[] : Array Nat)).toArray
   let mut lab := 1
   for _ in [0:len] do
@@ -333,74 +396,66 @@ def ipcTrace (ncells limit len : Nat) : GenM Unit := do
     let r4 ← rand 4
     let a ← if (s.blocked a0).isSome && r4 != 0 then rand ncells else pure a0
     let k ← rand 100
-    let line ←
-      if k < 10 then do
-        let (s', r) := stepR s a (.create 0)
-        s := s'
-        if let .ok hs := r then pools := pools.modify a (· ++ hs.toArray)
-        pure s!"create => {errOr r (listStr toString)}"
+    let h ← pickHandle pools[a]!
+    let op ←
+      if k < 10 then pure IOp.create
       else if k < 16 then do
-        let h ← pickHandle pools[a]!
         let bad ← rand 8
         let extra ← rand 100
         -- A veces bits que no son derechos (`InvalidArgs`).
         let mask ← if bad = 0 then pure (512 + extra) else randRights
-        let (s', r) := stepR s a (.dup h mask)
-        s := s'
-        if let .ok hs := r then pools := pools.modify a (· ++ hs.toArray)
-        pure s!"dup {h} {mask} => {errOr r (listStr toString)}"
-      else if k < 22 then do
-        let h ← pickHandle pools[a]!
-        let (s', r) := stepR s a (.drop h)
-        s := s'
-        pure s!"drop {h} => {errOr r (listStr toString)}"
+        pure (IOp.dup h mask)
+      else if k < 22 then pure (IOp.drop h)
       else if k < 30 then do
         let b0 ← rand ncells
-        let b := if b0 = a then (a + 1) % ncells else b0
-        let h ← pickHandle pools[a]!
-        let (s', r) := giveK s a b h
-        s := s'
-        if let .ok hs := r then pools := pools.modify b (· ++ hs.toArray)
-        pure s!"give {b} {h} => {errOr r (listStr toString)}"
+        pure (IOp.give (if b0 = a then (a + 1) % ncells else b0) h)
       else if k < 58 then do
-        let h ← pickHandle pools[a]!
         let n := [0, 0, 0, 0, 1, 1, 1, 2, 3, 5][← rand 10]!
         let mut hs : List Nat := []
         for _ in [0:n] do hs := hs ++ [← pickHandle pools[a]!]
-        let w := (← rand 3) = 0
-        let (s', r) := sendK s a h lab hs w
-        s := s'
-        let l := s!"send {h} {lab} {listStr toString hs} {if w then 1 else 0} => {errOr r (listStr toString)}"
+        let w := (← rand 3) == 0
+        let op := IOp.send h lab hs w
         lab := lab + 1
-        pure l
+        pure op
       else if k < 62 then do
-        let h ← pickHandle pools[a]!
         let cnt := 60 + (← rand 10)
-        let (s', r) := fillK s a h cnt lab
-        s := s'
-        let l := s!"fill {h} {cnt} {lab} => {r}"
+        let op := IOp.fill h cnt lab
         lab := lab + cnt
-        pure l
+        pure op
       else if k < 92 then do
-        let h ← pickHandle pools[a]!
-        let w := (← rand 3) = 0
-        let (s', r) := recvK s a h w
-        s := s'
-        if let .ok (_ :: hs) := r then pools := pools.modify a (· ++ hs.toArray)
-        let res := match r with
-          | .ok (l :: hs) => s!"ok {l} {listStr toString hs}"
-          | .ok [] => "ok"
-          | .error e => s!"err {e.name}"
-        pure s!"recv {h} {if w then 1 else 0} => {res}"
-      else do
-        let h ← pickHandle pools[a]!
-        pure s!"info {h} => {infoK s a h}"
-    emit s!"{a} {line} | {sysStr s ncells}"
+        let w := (← rand 3) == 0
+        pure (IOp.recv h w)
+      else pure (IOp.info h)
+    let (s', who, hs) ← emitOp s ncells a op
+    s := s'
+    pools := pools.modify who (· ++ hs.toArray)
+
+/-- Escenario fijo: un `recv` cuyas capacidades no entran en la CSpace no
+cambia nada; en particular, no despierta a quien espera lugar en esa cola.
+(Antes, el kernel sacaba el mensaje, despertaba a los emisores y lo
+devolvía al frente.) -/
+def ipcFullCSpace : GenM Unit := do
+  emit "I 2 3"
+  let (s, _, x) ← emitOp (initSys 2 3) 2 0 .create
+  let (s, _, y) ← emitOp s 2 0 (.give 1 x[1]!)
+  let (s, _, z) ← emitOp s 2 0 .create
+  -- Un mensaje con una capacidad, y la cola llena detrás.
+  let (s, _, _) ← emitOp s 2 0 (.send x[0]! 1 [z[1]!] false)
+  let (s, _, _) ← emitOp s 2 0 (.fill x[0]! 63 2)
+  -- La cell 0 espera lugar.
+  let (s, _, _) ← emitOp s 2 0 (.send x[0]! 65 [] true)
+  -- La cell 1 llena su CSpace: el primer mensaje no entra.
+  let (s, _, w) ← emitOp s 2 1 .create
+  let (s, _, _) ← emitOp s 2 1 (.recv y[0]! false)
+  let (s, _, _) ← emitOp s 2 1 (.drop w[1]!)
+  let (s, _, _) ← emitOp s 2 1 (.recv y[0]! false)
+  let _ ← emitOp s 2 0 (.send x[0]! 65 [] false)
 
 def ipcTraces : GenM Unit := do
   emit "# Generado por `lake exe tracegen` (verification/lean). No editar a mano."
   emit "# I <cells> <límite de cada CSpace>: escenario nuevo, sin canales."
   emit "# <cell> <op> <args> => <resultado> | b=<bloqueadas> q=<colas no vacías> c=<cerrados> n=<capacidades vivas>"
+  ipcFullCSpace
   for i in [0:80] do
     ipcTrace (2 + i % 3) ([3, 4, 6, 10, 1024][i % 5]!) (30 + i % 50)
 
