@@ -360,10 +360,11 @@ mod tests {
 /// Pruebas de Kani (ver `verification/kani.md`): desde un canal cualquiera
 /// (colas de hasta el límite, extremos cerrados o no, listas de espera
 /// cualesquiera), cada paso hace exactamente lo que dice su paso del modelo.
+/// El estado se mira sin armar vectores (largo y los dos primeros mensajes
+/// de cada cola), para que el problema le quede chico a Kani.
 #[cfg(kani)]
 mod proofs {
     use super::*;
-    use alloc::vec::Vec;
 
     /// Las listas de espera son una marca: alcanza para ver cuál se
     /// devuelve, cuál queda vacía (0) y cuál no se toca.
@@ -377,20 +378,16 @@ mod proofs {
         }
     }
 
-    fn idx(s: Side) -> usize {
-        s.index()
-    }
-
     /// Un canal cualquiera con límite 1 o 2.
     fn any_channel() -> Ch {
         let limit: usize = if kani::any() { 1 } else { 2 };
         let mut c = Ch::new(limit);
         for s in [Side::A, Side::B] {
-            let n: usize = kani::any();
-            kani::assume(n <= limit);
-            for _ in 0..n {
-                let m: u8 = kani::any();
-                let _ = c.send(s.peer(), || Ok(m));
+            for _ in 0..2 {
+                if kani::any() {
+                    let m: u8 = kani::any();
+                    let _ = c.send(s.peer(), || Ok(m));
+                }
             }
         }
         for s in [Side::A, Side::B] {
@@ -405,60 +402,65 @@ mod proofs {
         c
     }
 
-    /// Todo el estado: colas, cerrados y las cuatro listas (por lado:
-    /// quienes reciben en él y quienes envían hacia él).
-    #[derive(PartialEq, Eq)]
-    struct Snap {
-        queue: [Vec<u8>; 2],
-        closed: [bool; 2],
-        recv_w: [u8; 2],
-        send_w: [u8; 2],
+    /// Lo que hay en un extremo: largo de la cola y sus dos primeros
+    /// mensajes (el límite es 2), si está cerrado, quienes reciben en él y
+    /// quienes envían hacia él.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct End {
+        len: usize,
+        q: [Option<u8>; 2],
+        closed: bool,
+        recv_w: u8,
+        send_w: u8,
     }
 
-    fn snap(c: &mut Ch) -> Snap {
-        Snap {
-            queue: [
-                c.queue(Side::A).copied().collect(),
-                c.queue(Side::B).copied().collect(),
-            ],
-            closed: [c.is_closed(Side::A), c.is_closed(Side::B)],
-            recv_w: [*c.recv_waiters(Side::A), *c.recv_waiters(Side::B)],
+    fn end(c: &mut Ch, s: Side) -> End {
+        let q = {
+            let mut it = c.queue(s);
+            [it.next().copied(), it.next().copied()]
+        };
+        End {
+            len: c.queued(s),
+            q,
+            closed: c.is_closed(s),
+            recv_w: *c.recv_waiters(s),
             // `send_waiters(from)` es la lista del peer de `from`.
-            send_w: [*c.send_waiters(Side::B), *c.send_waiters(Side::A)],
+            send_w: *c.send_waiters(s.peer()),
         }
+    }
+
+    fn snap(c: &mut Ch, s: Side) -> (End, End) {
+        (end(c, s), end(c, s.peer()))
     }
 
     /// `send`: falla sin cambiar nada si el peer cerró, si su cola está
     /// llena o si `build` falla; si no, encola al final y devuelve (y vacía)
     /// la lista de quienes reciben en el peer. Nunca pasa del límite.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(3)]
     fn send_any() {
         let mut c = any_channel();
         let from = any_side();
-        let dst = idx(from.peer());
         let m: u8 = kani::any();
         let fail: bool = kani::any();
-        let before = snap(&mut c);
+        // `d`: el destino (el peer); `o`: el que envía.
+        let (d, o) = snap(&mut c, from.peer());
         let r = c.send(from, || if fail { Err(Error::NoMemory) } else { Ok(m) });
-        let after = snap(&mut c);
-        if before.closed[dst] {
-            assert!(r == Err(Error::PeerClosed) && after == before);
-        } else if before.queue[dst].len() >= c.limit() {
-            assert!(r == Err(Error::WouldBlock) && after == before);
+        let (d2, o2) = snap(&mut c, from.peer());
+        assert!(o2 == o);
+        if d.closed {
+            assert!(r == Err(Error::PeerClosed) && d2 == d);
+        } else if d.len >= c.limit() {
+            assert!(r == Err(Error::WouldBlock) && d2 == d);
         } else if fail {
-            assert!(r == Err(Error::NoMemory) && after == before);
+            assert!(r == Err(Error::NoMemory) && d2 == d);
         } else {
-            assert!(r == Ok(before.recv_w[dst]));
-            let mut q = before.queue[dst].clone();
-            q.push(m);
-            assert!(after.queue[dst] == q);
-            assert!(after.recv_w[dst] == 0);
-            assert!(after.queue[1 - dst] == before.queue[1 - dst]);
-            assert!(after.closed == before.closed && after.send_w == before.send_w);
-            assert!(after.recv_w[1 - dst] == before.recv_w[1 - dst]);
+            assert!(r == Ok(d.recv_w));
+            assert!(d2.len == d.len + 1 && d2.q[d.len] == Some(m));
+            assert!(d.len == 0 || d2.q[0] == d.q[0]);
+            assert!(d2.recv_w == 0 && d2.send_w == d.send_w && d2.closed == d.closed);
         }
-        assert!(after.queue[dst].len() <= c.limit());
+        assert!(d2.len <= c.limit());
     }
 
     /// `recv_with`: sin mensajes, `PeerClosed` o `WouldBlock` sin cambiar
@@ -466,34 +468,31 @@ mod proofs {
     /// si acepta, entrega el primero (FIFO) y devuelve (y vacía) la lista de
     /// quienes envían hacia este extremo.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(3)]
     fn recv_any() {
         let mut c = any_channel();
         let at = any_side();
-        let me = idx(at);
         let reject: bool = kani::any();
-        let before = snap(&mut c);
+        let (me, p) = snap(&mut c, at);
         let r = c.recv_with(at, |m| if reject { Err(Error::NoMemory) } else { Ok(*m) });
-        let after = snap(&mut c);
-        match before.queue[me].first() {
+        let (me2, p2) = snap(&mut c, at);
+        assert!(p2 == p);
+        match me.q[0] {
             None => {
-                let e = if before.closed[1 - me] {
+                let e = if p.closed {
                     Error::PeerClosed
                 } else {
                     Error::WouldBlock
                 };
-                assert!(r.err() == Some(e) && after == before);
+                assert!(r.err() == Some(e) && me2 == me);
             }
             Some(_) if reject => {
-                assert!(r.err() == Some(Error::NoMemory) && after == before);
+                assert!(r.err() == Some(Error::NoMemory) && me2 == me);
             }
-            Some(&first) => {
-                assert!(r.ok() == Some((first, first, before.send_w[me])));
-                assert!(after.queue[me][..] == before.queue[me][1..]);
-                assert!(after.send_w[me] == 0);
-                assert!(after.queue[1 - me] == before.queue[1 - me]);
-                assert!(after.closed == before.closed && after.recv_w == before.recv_w);
-                assert!(after.send_w[1 - me] == before.send_w[1 - me]);
+            Some(first) => {
+                assert!(r.ok() == Some((first, first, me.send_w)));
+                assert!(me2.len + 1 == me.len && me2.q[0] == me.q[1] && me2.q[1].is_none());
+                assert!(me2.send_w == 0 && me2.recv_w == me.recv_w && me2.closed == me.closed);
             }
         }
     }
@@ -502,64 +501,50 @@ mod proofs {
     /// condición de espera del modelo vale (`waitRecv`, `waitSend`), y no
     /// cambian nada más.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(3)]
     fn wait_any() {
         let mut c = any_channel();
         let s = any_side();
-        let me = idx(s);
-        let peer = idx(s.peer());
-        let before = snap(&mut c);
         let limit = c.limit();
+        let (me, p) = snap(&mut c, s);
         let recv: bool = kani::any();
         let (should, got) = if recv {
-            let should = before.queue[me].is_empty() && !before.closed[peer];
+            let should = me.len == 0 && !p.closed;
             (should, c.wait_recv(s).map(|l| *l = 77))
         } else {
-            let should = !before.closed[peer] && before.queue[peer].len() >= limit;
+            let should = !p.closed && p.len >= limit;
             (should, c.wait_send(s).map(|l| *l = 77))
         };
-        let after = snap(&mut c);
+        let (me2, p2) = snap(&mut c, s);
         assert!(got.is_ok() == should);
         if !should {
-            assert!(got == Err(Error::InvalidArgs) && after == before);
+            assert!(got == Err(Error::InvalidArgs) && me2 == me && p2 == p);
         } else if recv {
             // La lista que dio es la de quienes reciben en `s`.
-            assert!(after.recv_w[me] == 77 && after.recv_w[peer] == before.recv_w[peer]);
-            assert!(after.queue == before.queue && after.closed == before.closed);
-            assert!(after.send_w == before.send_w);
+            assert!(me2 == End { recv_w: 77, ..me } && p2 == p);
         } else {
             // La de quienes envían hacia el peer de `s`.
-            assert!(after.send_w[peer] == 77 && after.send_w[me] == before.send_w[me]);
-            assert!(after.queue == before.queue && after.closed == before.closed);
-            assert!(after.recv_w == before.recv_w);
+            assert!(p2 == End { send_w: 77, ..p } && me2 == me);
         }
     }
 
     /// `close`: el extremo queda cerrado y con la cola vacía (sus mensajes
-    /// salen como huérfanos), las cuatro listas salen y quedan vacías, y la
-    /// cola del peer no cambia.
+    /// salen como huérfanos, en orden), las cuatro listas salen y quedan
+    /// vacías, y la cola del peer no cambia.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(3)]
     fn close_any() {
         let mut c = any_channel();
         let s = any_side();
-        let me = idx(s);
-        let peer = idx(s.peer());
-        let before = snap(&mut c);
+        let (me, p) = snap(&mut c, s);
         let closed = c.close(s);
-        let after = snap(&mut c);
-        assert!(closed.orphans.iter().copied().collect::<Vec<u8>>() == before.queue[me]);
-        assert!(
-            closed.waiters
-                == [
-                    before.recv_w[me],
-                    before.send_w[me],
-                    before.recv_w[peer],
-                    before.send_w[peer]
-                ]
-        );
-        assert!(after.closed[me] && after.closed[peer] == before.closed[peer]);
-        assert!(after.queue[me].is_empty() && after.queue[peer] == before.queue[peer]);
-        assert!(after.recv_w == [0, 0] && after.send_w == [0, 0]);
+        let (me2, p2) = snap(&mut c, s);
+        assert!(closed.orphans.len() == me.len);
+        assert!(closed.orphans.front().copied() == me.q[0]);
+        assert!(closed.orphans.get(1).copied() == me.q[1]);
+        assert!(closed.waiters == [me.recv_w, me.send_w, p.recv_w, p.send_w]);
+        assert!(me2.closed && me2.len == 0 && me2.recv_w == 0 && me2.send_w == 0);
+        assert!(p2.len == p.len && p2.q == p.q && p2.closed == p.closed);
+        assert!(p2.recv_w == 0 && p2.send_w == 0);
     }
 }
