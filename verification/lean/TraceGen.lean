@@ -14,7 +14,14 @@ contratos de `nsos_contract::protocols`. `crates/contract/tests/contract_model.r
 exige que la `const fn` `check` de Rust dé lo mismo y que las tablas que
 genera la macro sean estas.
 
-Uso: `lake exe tracegen <cspace.trace> [<contract.trace>]`
+Y genera `crates/kcore/tests/data/ipc_model.trace`: escenarios de varias
+cells con canales, ejecutados con `Sys.step` (syscalls de canal, bloqueo y
+recolección). `crates/kcore/tests/ipc_model.rs` los repite sobre la
+`CSpace`, las colas de `nsos_kcore::channel` y el recolector de
+`nsos_kcore::ipc_gc` reales, y exige el mismo resultado y el mismo estado
+después de cada paso.
+
+Uso: `lake exe tracegen <cspace.trace> [<contract.trace> [<ipc.trace>]]`
 -/
 
 open Nsos
@@ -219,6 +226,184 @@ def contractTraces : GenM Unit := do
   emit s!"P tcp_data {Contract.tcpData.start} {transStr Contract.tcpData}"
   emit s!"P hostkey {Contract.hostkey.start} {transStr Contract.hostkey}"
 
+/-! ## IPC: colas de canal, bloqueo y recolección (`Sys`) -/
+
+def objStr : Obj → String
+  | .endpoint p s => s!"{p}.{if s then 1 else 0}"
+
+def ipcCapStr (c : Cap Obj) : String := s!"{objStr c.obj}:{c.rights.bits}"
+
+def waitStr : Wait → String
+  | .recv e => s!"r{objStr e}"
+  | .send e => s!"s{objStr e}"
+
+/-- Estado observable: quién está bloqueado y en qué extremo, el largo de
+cada cola no vacía, los extremos cerrados y las capacidades vivas de cada
+cell. -/
+def sysStr (s : Sys) (ncells : Nat) : String :=
+  let b := (List.range ncells).filterMap fun t =>
+    (s.blocked t).map fun w => s!"{t}{waitStr w}"
+  let q := s.endpoints.filterMap fun e =>
+    match (s.queue e).length with
+    | 0 => none
+    | n => some s!"{objStr e}:{n}"
+  let c := (s.endpoints.filter fun e => s.closed e).map objStr
+  let n := s.cells.map fun cs => toString cs.live
+  s!"b={listStr id b} q={listStr id q} c={listStr id c} n={",".intercalate n}"
+
+/-- Una syscall: si falla, el estado no cambia. -/
+def stepR (s : Sys) (a : Nat) (op : Op) : Sys × Except Err (List Nat) :=
+  match s.step a op with
+  | .ok (s', r) => (s', .ok r)
+  | .error e => (s, .error e)
+
+/-- `channel_send` del kernel: si la cola está llena y la cell espera, bajo
+el mismo lock se anota (`waitSend`) y queda bloqueada. -/
+def sendK (s : Sys) (a h l : Nat) (hs : List Nat) (w : Bool) : Sys × Except Err (List Nat) :=
+  match s.step a (.send h l hs) with
+  | .ok (s', r) => (s', .ok r)
+  | .error .wouldBlock =>
+    if w && (s.blocked a).isNone then
+      match s.step a (.waitSend h) with
+      | .ok (s', _) => (s', .error .wouldBlock)
+      | .error _ => (s, .error .wouldBlock)
+    else (s, .error .wouldBlock)
+  | .error e => (s, .error e)
+
+/-- `channel_recv` del kernel: sin mensajes y con el peer abierto, si la
+cell espera, bajo el mismo lock se anota (`waitRecv`). -/
+def recvK (s : Sys) (a h : Nat) (w : Bool) : Sys × Except Err (List Nat) :=
+  match s.step a (.recv h) with
+  | .ok (s', r) => (s', .ok r)
+  | .error .wouldBlock =>
+    if w && (s.blocked a).isNone then
+      match s.step a (.waitRecv h) with
+      | .ok (s', _) => (s', .error .wouldBlock)
+      | .error _ => (s, .error .wouldBlock)
+    else (s, .error .wouldBlock)
+  | .error e => (s, .error e)
+
+/-- El kernel pasa una capacidad de la cell `a` a la `b` (como `cell_spawn`
+o `boot` en `Examples.lean`): primero entra en `b`, después sale de `a`. No
+es una syscall de canal, así que no hay recolección. -/
+def giveK (s : Sys) (a b h : Nat) : Sys × Except Err (List Nat) :=
+  match s.cellAt a, s.cellAt b with
+  | .ok ca, .ok cb =>
+    match ca.get h with
+    | .error e => (s, .error e)
+    | .ok c =>
+      match cb.insert c with
+      | .error e => (s, .error e)
+      | .ok (cb', h') =>
+        match ca.remove h with
+        | .ok (ca', _) => ({ s with cells := (s.cells.set b cb').set a ca' }, .ok [h'])
+        | .error e => (s, .error e)
+  | _, _ => (s, .error .badHandle)
+
+/-- Qué capacidad nombra un handle (sin cambiar nada). -/
+def infoK (s : Sys) (a h : Nat) : String :=
+  match s.cellAt a with
+  | .ok cs => errOr (cs.get h) ipcCapStr
+  | .error e => s!"err {e.name}"
+
+/-- `k` envíos sin capacidades ni espera, con etiquetas `l, l+1, …`, hasta
+el primero que falla (para llenar una cola). -/
+def fillK (s : Sys) (a h k l : Nat) : Sys × String := Id.run do
+  let mut s := s
+  for i in [0:k] do
+    match s.step a (.send h (l + i) []) with
+    | .ok (s', _) => s := s'
+    | .error e => return (s, s!"err {e.name} {i}")
+  return (s, s!"ok {k}")
+
+/-- Un escenario: `ncells` cells con CSpaces de `limit` capacidades, sin
+canales, y `len` operaciones al azar. -/
+def ipcTrace (ncells limit len : Nat) : GenM Unit := do
+  emit s!"I {ncells} {limit}"
+  let mut s : Sys :=
+    { cells := List.replicate ncells (CSpace.new limit), queue := fun _ => [],
+      closed := fun _ => false, nextPair := 0, recvWaiters := fun _ => [],
+      sendWaiters := fun _ => [], blocked := fun _ => none, nextMsg := 0,
+      fate := fun _ => .unsent, contract := fun _ => 0 }
+  let mut pools : Array (Array Nat) := (List.replicate ncells (#[] : Array Nat)).toArray
+  let mut lab := 1
+  for _ in [0:len] do
+    -- Casi siempre una cell que no está bloqueada.
+    let a0 ← rand ncells
+    let r4 ← rand 4
+    let a ← if (s.blocked a0).isSome && r4 != 0 then rand ncells else pure a0
+    let k ← rand 100
+    let line ←
+      if k < 10 then do
+        let (s', r) := stepR s a (.create 0)
+        s := s'
+        if let .ok hs := r then pools := pools.modify a (· ++ hs.toArray)
+        pure s!"create => {errOr r (listStr toString)}"
+      else if k < 16 then do
+        let h ← pickHandle pools[a]!
+        let bad ← rand 8
+        let extra ← rand 100
+        -- A veces bits que no son derechos (`InvalidArgs`).
+        let mask ← if bad = 0 then pure (512 + extra) else randRights
+        let (s', r) := stepR s a (.dup h mask)
+        s := s'
+        if let .ok hs := r then pools := pools.modify a (· ++ hs.toArray)
+        pure s!"dup {h} {mask} => {errOr r (listStr toString)}"
+      else if k < 22 then do
+        let h ← pickHandle pools[a]!
+        let (s', r) := stepR s a (.drop h)
+        s := s'
+        pure s!"drop {h} => {errOr r (listStr toString)}"
+      else if k < 30 then do
+        let b0 ← rand ncells
+        let b := if b0 = a then (a + 1) % ncells else b0
+        let h ← pickHandle pools[a]!
+        let (s', r) := giveK s a b h
+        s := s'
+        if let .ok hs := r then pools := pools.modify b (· ++ hs.toArray)
+        pure s!"give {b} {h} => {errOr r (listStr toString)}"
+      else if k < 58 then do
+        let h ← pickHandle pools[a]!
+        let n := [0, 0, 0, 0, 1, 1, 1, 2, 3, 5][← rand 10]!
+        let mut hs : List Nat := []
+        for _ in [0:n] do hs := hs ++ [← pickHandle pools[a]!]
+        let w := (← rand 3) = 0
+        let (s', r) := sendK s a h lab hs w
+        s := s'
+        let l := s!"send {h} {lab} {listStr toString hs} {if w then 1 else 0} => {errOr r (listStr toString)}"
+        lab := lab + 1
+        pure l
+      else if k < 62 then do
+        let h ← pickHandle pools[a]!
+        let cnt := 60 + (← rand 10)
+        let (s', r) := fillK s a h cnt lab
+        s := s'
+        let l := s!"fill {h} {cnt} {lab} => {r}"
+        lab := lab + cnt
+        pure l
+      else if k < 92 then do
+        let h ← pickHandle pools[a]!
+        let w := (← rand 3) = 0
+        let (s', r) := recvK s a h w
+        s := s'
+        if let .ok (_ :: hs) := r then pools := pools.modify a (· ++ hs.toArray)
+        let res := match r with
+          | .ok (l :: hs) => s!"ok {l} {listStr toString hs}"
+          | .ok [] => "ok"
+          | .error e => s!"err {e.name}"
+        pure s!"recv {h} {if w then 1 else 0} => {res}"
+      else do
+        let h ← pickHandle pools[a]!
+        pure s!"info {h} => {infoK s a h}"
+    emit s!"{a} {line} | {sysStr s ncells}"
+
+def ipcTraces : GenM Unit := do
+  emit "# Generado por `lake exe tracegen` (verification/lean). No editar a mano."
+  emit "# I <cells> <límite de cada CSpace>: escenario nuevo, sin canales."
+  emit "# <cell> <op> <args> => <resultado> | b=<bloqueadas> q=<colas no vacías> c=<cerrados> n=<capacidades vivas>"
+  for i in [0:80] do
+    ipcTrace (2 + i % 3) ([3, 4, 6, 10, 1024][i % 5]!) (30 + i % 50)
+
 def writeLines (path : String) (gen : GenM Unit) : IO Unit := do
   let (((), _), lines) ← (gen.run ⟨20261119⟩).run #[]
   IO.FS.writeFile path ("\n".intercalate lines.toList ++ "\n")
@@ -234,4 +419,5 @@ def main (args : List String) : IO UInt32 := do
     wrapTrace
   writeLines path gen
   if let some p := args[1]? then writeLines p contractTraces
+  if let some p := args[2]? then writeLines p ipcTraces
   return 0
