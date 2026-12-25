@@ -361,7 +361,8 @@ mod tests {
 /// (colas de hasta el límite, extremos cerrados o no, listas de espera
 /// cualesquiera), cada paso hace exactamente lo que dice su paso del modelo.
 /// El estado se mira sin armar vectores (largo y los dos primeros mensajes
-/// de cada cola), para que el problema le quede chico a Kani.
+/// de cada cola) y las colas tienen su lugar reservado, para que el problema
+/// le quede chico a Kani.
 #[cfg(kani)]
 mod proofs {
     use super::*;
@@ -382,6 +383,11 @@ mod proofs {
     fn any_channel() -> Ch {
         let limit: usize = if kani::any() { 1 } else { 2 };
         let mut c = Ch::new(limit);
+        // Con el lugar reservado: que la cola crezca (realloc de
+        // `VecDeque`, código de la biblioteca) deja a Kani sin memoria.
+        for h in c.halves.iter_mut() {
+            h.queue = VecDeque::with_capacity(2);
+        }
         for s in [Side::A, Side::B] {
             for _ in 0..2 {
                 if kani::any() {
@@ -415,10 +421,8 @@ mod proofs {
     }
 
     fn end(c: &mut Ch, s: Side) -> End {
-        let q = {
-            let mut it = c.queue(s);
-            [it.next().copied(), it.next().copied()]
-        };
+        let queue = &c.halves[s.index()].queue;
+        let q = [queue.get(0).copied(), queue.get(1).copied()];
         End {
             len: c.queued(s),
             q,
