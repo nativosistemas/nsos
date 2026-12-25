@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use nsos_abi::msg::{MsgHeader, MAX_DATA};
 use nsos_abi::{Error, ObjectType, Rights};
+use nsos_kcore::channel::{Channel, Side};
 use nsos_kcore::cspace::{CSpace, Cap};
 use nsos_kcore::elf;
 
@@ -399,10 +400,9 @@ pub fn ipc_gc() -> usize {
             .iter()
             .map(|e| {
                 let in_flight = e.in_flight.load(Ordering::Relaxed);
-                let sides = e.pair.sides.lock();
-                let contents = sides[e.side]
-                    .queue
-                    .iter()
+                let ch = e.pair.ch.lock();
+                let contents = ch
+                    .queue(e.side)
                     .flat_map(|m| m.caps.iter())
                     .filter_map(|c| {
                         let KObject::Channel(x) = &c.object else {
@@ -424,7 +424,7 @@ pub fn ipc_gc() -> usize {
             .iter()
             .zip(&garbage)
             .filter(|(_, g)| **g)
-            .map(|(e, _)| core::mem::take(&mut e.pair.sides.lock()[e.side].queue))
+            .map(|(e, _)| e.pair.ch.lock().take_queue(e.side))
             .collect();
         (nodes, queues)
     });
@@ -434,23 +434,6 @@ pub fn ipc_gc() -> usize {
     drop(garbage_queues);
     drop(nodes);
     freed
-}
-
-#[derive(Default)]
-struct Side {
-    /// Mensajes que le llegan a este extremo. En caja: la cola guarda
-    /// punteros, así lo que retiene después de vaciarse es poco (y está en
-    /// [`CHANNEL_KMEM`]).
-    queue: VecDeque<alloc::boxed::Box<QueuedMsg>>,
-    /// Este extremo ya no tiene dueños.
-    closed: bool,
-    /// Hilos esperando recibir en este extremo. Pueden ser varios (varias
-    /// cells con el mismo extremo): con un solo lugar, la segunda espera
-    /// pisaba a la primera y esa no se despertaba nunca (lo encontró el
-    /// modelo de `verification/lean/Nsos/Ipc.lean`).
-    recv_waiters: WaitList,
-    /// Hilos esperando espacio para enviar *hacia* este extremo.
-    send_waiters: WaitList,
 }
 
 /// Registra al hilo actual en una lista de espera (una sola vez, pagando el
@@ -464,7 +447,14 @@ fn wait_on(list: &mut WaitList) -> Result<(), Error> {
 
 /// Par de extremos conectados.
 pub struct ChannelPair {
-    sides: IrqSpinLock<[Side; 2]>,
+    /// Colas y listas de espera de los dos extremos (`nsos_kcore::channel`).
+    /// Los mensajes van en caja: la cola guarda punteros, así lo que retiene
+    /// después de vaciarse es poco (y está en [`CHANNEL_KMEM`]). Las listas
+    /// de espera pueden tener varios hilos (varias cells con el mismo
+    /// extremo): con un solo lugar, la segunda espera pisaba a la primera y
+    /// esa no se despertaba nunca (lo encontró el modelo de
+    /// `verification/lean/Nsos/Ipc.lean`).
+    ch: IrqSpinLock<Channel<alloc::boxed::Box<QueuedMsg>, WaitList>>,
     /// Contrato declarado al crearlo (0 = sin contrato). No cambia nunca: no
     /// hay forma de escribirlo después de `channel_create`
     /// (`Sys.step_contract_fixed` en `verification/lean/Nsos/ContractId.lean`).
@@ -484,7 +474,7 @@ impl Drop for ChannelPair {
 /// Un extremo de canal. Se cierra cuando muere su última capacidad.
 pub struct Endpoint {
     pair: Arc<ChannelPair>,
-    side: usize,
+    side: Side,
     /// Cuántas capacidades a este extremo viajan en mensajes encolados.
     in_flight: AtomicUsize,
 }
@@ -512,29 +502,25 @@ pub fn channel_create_paid(
 
 fn channel_new(contract: u64, payer: Option<Arc<Account>>) -> (Arc<Endpoint>, Arc<Endpoint>) {
     let pair = Arc::new(ChannelPair {
-        sides: IrqSpinLock::new(Default::default()),
+        ch: IrqSpinLock::new(Channel::new(QUEUE_LIMIT)),
         contract,
         payer,
     });
     (
         Arc::new(Endpoint {
             pair: pair.clone(),
-            side: 0,
+            side: Side::A,
             in_flight: AtomicUsize::new(0),
         }),
         Arc::new(Endpoint {
             pair,
-            side: 1,
+            side: Side::B,
             in_flight: AtomicUsize::new(0),
         }),
     )
 }
 
 impl Endpoint {
-    fn peer(&self) -> usize {
-        1 - self.side
-    }
-
     /// El contrato del canal (el mismo para los dos extremos).
     pub fn contract(&self) -> u64 {
         self.pair.contract
@@ -544,58 +530,67 @@ impl Endpoint {
     /// solo se llama a `build` (que mueve las capacidades fuera del CSpace
     /// del emisor) si el envío va a tener éxito, así el envío es atómico.
     /// Con la cola llena devuelve `WouldBlock` y, si `wait`, deja al hilo
-    /// registrado y marcado bloqueado.
+    /// registrado y marcado bloqueado (pasos `send` y `waitSend` del modelo,
+    /// bajo el mismo lock).
     pub fn send_with(
         &self,
         wait: bool,
         build: impl FnOnce() -> Result<QueuedMsg, Error>,
     ) -> Result<(), Error> {
-        let mut sides = self.pair.sides.lock();
-        let peer = &mut sides[self.peer()];
-        if peer.closed {
-            return Err(Error::PeerClosed);
-        }
-        if peer.queue.len() >= QUEUE_LIMIT {
-            if wait {
-                wait_on(&mut peer.send_waiters)?;
+        let mut ch = self.pair.ch.lock();
+        match ch.send(self.side, || build().map(alloc::boxed::Box::new)) {
+            Ok(mut woken) => {
+                woken.wake_all();
+                Ok(())
             }
-            return Err(Error::WouldBlock);
+            Err(Error::WouldBlock) => {
+                if wait {
+                    // Bajo el mismo lock la cola sigue llena: no falla.
+                    if let Ok(list) = ch.wait_send(self.side) {
+                        wait_on(list)?;
+                    }
+                }
+                Err(Error::WouldBlock)
+            }
+            Err(e) => Err(e),
         }
-        let msg = build()?;
-        peer.queue.push_back(alloc::boxed::Box::new(msg));
-        peer.recv_waiters.wake_all();
-        Ok(())
     }
 
-    /// Intenta sacar un mensaje. `Err(WouldBlock)` si no hay (y, si `wait`,
-    /// el hilo queda registrado y marcado bloqueado); `Err(PeerClosed)` si no
-    /// hay y el peer cerró.
+    /// Recibe un mensaje *bajo el lock del canal*: se lo pasa a `accept`
+    /// (que mete sus capacidades en el CSpace del receptor) y solo lo saca de
+    /// la cola si `accept` acepta. Si `accept` falla, el mensaje queda
+    /// primero en la cola y no se despierta a nadie (en el modelo, un `recv`
+    /// que falla no cambia nada). `Err(WouldBlock)` si no hay (y, si `wait`,
+    /// el hilo queda registrado y marcado bloqueado); `Err(PeerClosed)` si
+    /// no hay y el peer cerró.
+    pub fn recv_with<R>(
+        &self,
+        wait: bool,
+        accept: impl FnOnce(&mut QueuedMsg) -> Result<R, Error>,
+    ) -> Result<(QueuedMsg, R), Error> {
+        let mut ch = self.pair.ch.lock();
+        match ch.recv_with(self.side, |m| accept(m)) {
+            Ok((m, r, mut woken)) => {
+                woken.wake_all();
+                Ok((*m, r))
+            }
+            Err(Error::WouldBlock) => {
+                if wait {
+                    // Bajo el mismo lock la cola sigue vacía: no falla.
+                    if let Ok(list) = ch.wait_recv(self.side) {
+                        wait_on(list)?;
+                    }
+                }
+                Err(Error::WouldBlock)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Saca un mensaje tal cual (para hilos del kernel, que no tienen
+    /// CSpace). Como [`recv_with`](Self::recv_with) aceptando siempre.
     pub fn try_recv(&self, wait: bool) -> Result<QueuedMsg, Error> {
-        let mut sides = self.pair.sides.lock();
-        let peer_closed = sides[self.peer()].closed;
-        let me = &mut sides[self.side];
-        if let Some(m) = me.queue.pop_front() {
-            me.send_waiters.wake_all();
-            return Ok(*m);
-        }
-        if peer_closed {
-            return Err(Error::PeerClosed);
-        }
-        if wait {
-            wait_on(&mut me.recv_waiters)?;
-        }
-        Err(Error::WouldBlock)
-    }
-
-    /// Devuelve un mensaje al frente de la cola (si el receptor no pudo
-    /// aceptarlo, p. ej. por CSpace lleno). Vuelve a haber un mensaje: se
-    /// despierta a quienes esperaban `READABLE` (como `raise` en
-    /// `verification/lean/Nsos/Wait.lean`).
-    pub fn unrecv(&self, m: QueuedMsg) {
-        let mut sides = self.pair.sides.lock();
-        let me = &mut sides[self.side];
-        me.queue.push_front(alloc::boxed::Box::new(m));
-        me.recv_waiters.wake_all();
+        self.recv_with(wait, |_| Ok(())).map(|(m, ())| m)
     }
 
     /// Paso `scan` de `wait` para este extremo, bajo el lock del canal:
@@ -610,47 +605,31 @@ impl Endpoint {
     /// alcanza, `NoMemory` (paso `fail` del modelo: `wait` vuelve sin dormir).
     pub fn watch(&self, wanted: u32, register: bool) -> Result<u32, Error> {
         use nsos_abi::cap::signals::{PEER_CLOSED, READABLE, WRITABLE};
-        let mut sides = self.pair.sides.lock();
+        let mut ch = self.pair.ch.lock();
         if register {
             if wanted & (READABLE | PEER_CLOSED) != 0 {
-                sides[self.side].recv_waiters.add_current()?;
+                ch.recv_waiters(self.side).add_current()?;
             }
             if wanted & WRITABLE != 0 {
-                sides[self.peer()].send_waiters.add_current()?;
+                ch.send_waiters(self.side).add_current()?;
             }
         }
-        Ok(nsos_kcore::wait::channel_signals(
-            nsos_kcore::wait::ChannelState {
-                queued: sides[self.side].queue.len(),
-                peer_closed: sides[self.peer()].closed,
-                peer_queued: sides[self.peer()].queue.len(),
-                limit: QUEUE_LIMIT,
-            },
-        ))
+        Ok(nsos_kcore::wait::channel_signals(ch.state(self.side)))
     }
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        let (orphans, waiters) = {
-            let mut sides = self.pair.sides.lock();
-            let me = &mut sides[self.side];
-            me.closed = true;
-            let orphans = core::mem::take(&mut me.queue);
-            // Todos los que esperaban en este extremo o en su peer: ninguno
-            // puede seguir esperando (como `gc` en el modelo de Lean).
-            let mut waiters = me.recv_waiters.take();
-            waiters.append(&mut me.send_waiters.take());
-            let peer = &mut sides[1 - self.side];
-            waiters.append(&mut peer.recv_waiters.take());
-            waiters.append(&mut peer.send_waiters.take());
-            (orphans, waiters)
-        };
+        // Todos los que esperaban en este extremo o en su peer: ninguno
+        // puede seguir esperando (como `gc` en el modelo de Lean).
+        let closed = self.pair.ch.lock().close(self.side);
         // Fuera del lock: al soltarse, cada registro se devuelve a quien lo
         // pagó.
-        waitlist::wake(waiters);
+        for mut w in closed.waiters {
+            w.wake_all();
+        }
         // Soltar fuera del lock: pueden contener extremos de este mismo canal.
-        drop(orphans);
+        drop(closed.orphans);
     }
 }
 
