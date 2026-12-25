@@ -23,7 +23,6 @@
 //! `lake exe tracegen`) sobre este código, la `CSpace` y el recolector reales,
 //! y exige los mismos resultados y el mismo estado después de cada paso.
 
-use alloc::collections::VecDeque;
 use nsos_abi::Error;
 
 /// Uno de los dos extremos de un canal (`Obj.endpoint par lado` en el
@@ -53,10 +52,87 @@ impl Side {
     }
 }
 
+/// Cola FIFO de a lo sumo `N` mensajes, con el lugar fijo: encolar nunca
+/// pide memoria (la del canal se reserva y se cobra al crearlo).
+pub struct Ring<M, const N: usize> {
+    slots: [Option<M>; N],
+    /// Posición del primero.
+    head: usize,
+    /// Cuántos hay.
+    len: usize,
+}
+
+impl<M, const N: usize> Ring<M, N> {
+    /// Una cola vacía.
+    pub fn new() -> Self {
+        Ring {
+            slots: core::array::from_fn(|_| None),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Cuántos mensajes hay.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// ¿Está vacía?
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// El mensaje `i` (0 es el primero).
+    pub fn get(&self, i: usize) -> Option<&M> {
+        if i >= self.len {
+            return None;
+        }
+        self.slots[(self.head + i) % N].as_ref()
+    }
+
+    /// Los mensajes, en orden.
+    pub fn iter(&self) -> impl Iterator<Item = &M> {
+        (0..self.len).filter_map(move |i| self.get(i))
+    }
+
+    /// Agrega al final; si no hay lugar, lo devuelve.
+    fn push_back(&mut self, m: M) -> Result<(), M> {
+        if self.len >= N {
+            return Err(m);
+        }
+        self.slots[(self.head + self.len) % N] = Some(m);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn front_mut(&mut self) -> Option<&mut M> {
+        if self.len == 0 {
+            return None;
+        }
+        self.slots[self.head].as_mut()
+    }
+
+    fn pop_front(&mut self) -> Option<M> {
+        if self.len == 0 {
+            return None;
+        }
+        let m = self.slots[self.head].take();
+        self.head = (self.head + 1) % N;
+        self.len -= 1;
+        m
+    }
+}
+
+impl<M, const N: usize> Default for Ring<M, N> {
+    fn default() -> Self {
+        Ring::new()
+    }
+}
+
 /// Lo que guarda un extremo.
-struct Half<M, L> {
+struct Half<M, L, const N: usize> {
     /// Mensajes que le llegan, en orden.
-    queue: VecDeque<M>,
+    queue: Ring<M, N>,
     /// El extremo ya no tiene dueños.
     closed: bool,
     /// Quienes esperan recibir en este extremo (`recvWaiters`).
@@ -66,40 +142,37 @@ struct Half<M, L> {
     send_waiters: L,
 }
 
-/// Las colas y listas de espera de un canal. `M` es el mensaje y `L` una
+/// Las colas y listas de espera de un canal. `M` es el mensaje, `L` una
 /// lista de espera (el kernel usa `WaitList`; las pruebas, una lista de
-/// cells). Una lista que hay que despertar se devuelve entera, y en su lugar
-/// queda una vacía (`L::default()`), como `wakeAll` en el modelo.
-pub struct Channel<M, L> {
-    halves: [Half<M, L>; 2],
-    /// Mensajes que entran en cada cola (`QUEUE_LIMIT`).
-    limit: usize,
+/// cells) y `N` los mensajes que entran en cada cola (`QUEUE_LIMIT`). Una
+/// lista que hay que despertar se devuelve entera, y en su lugar queda una
+/// vacía (`L::default()`), como `wakeAll` en el modelo.
+pub struct Channel<M, L, const N: usize> {
+    halves: [Half<M, L, N>; 2],
 }
 
 /// Lo que queda de un extremo al cerrarlo: su cola (los mensajes se
 /// descartan) y las cuatro listas de espera del canal, para despertarlas.
-pub struct Closed<M, L> {
+pub struct Closed<M, L, const N: usize> {
     /// Mensajes que nadie va a recibir.
-    pub orphans: VecDeque<M>,
+    pub orphans: Ring<M, N>,
     /// Quienes esperaban en este extremo o en su peer.
     pub waiters: [L; 4],
 }
 
-impl<M, L: Default> Channel<M, L> {
-    /// Un canal abierto con las colas vacías; en cada una entran `limit`
-    /// mensajes.
-    pub fn new(limit: usize) -> Self {
+impl<M, L: Default, const N: usize> Channel<M, L, N> {
+    /// Un canal abierto con las colas vacías.
+    pub fn new() -> Self {
         Channel {
             halves: [Half::new(), Half::new()],
-            limit,
         }
     }
 
-    fn half(&self, s: Side) -> &Half<M, L> {
+    fn half(&self, s: Side) -> &Half<M, L, N> {
         &self.halves[s.index()]
     }
 
-    fn half_mut(&mut self, s: Side) -> &mut Half<M, L> {
+    fn half_mut(&mut self, s: Side) -> &mut Half<M, L, N> {
         &mut self.halves[s.index()]
     }
 
@@ -114,16 +187,18 @@ impl<M, L: Default> Channel<M, L> {
         from: Side,
         build: impl FnOnce() -> Result<M, Error>,
     ) -> Result<L, Error> {
-        let limit = self.limit;
         let dst = self.half_mut(from.peer());
         if dst.closed {
             return Err(Error::PeerClosed);
         }
-        if dst.queue.len() >= limit {
+        if dst.queue.len() >= N {
             return Err(Error::WouldBlock);
         }
         let m = build()?;
-        dst.queue.push_back(m);
+        if dst.queue.push_back(m).is_err() {
+            // Acaba de ver que hay lugar.
+            return Err(Error::WouldBlock);
+        }
         Ok(core::mem::take(&mut dst.recv_waiters))
     }
 
@@ -132,9 +207,8 @@ impl<M, L: Default> Channel<M, L> {
     /// lugar en la cola del peer. `InvalidArgs` si ya no hay que esperar
     /// (el peer cerró o hay lugar): quien llama reintenta.
     pub fn wait_send(&mut self, from: Side) -> Result<&mut L, Error> {
-        let limit = self.limit;
         let dst = self.half_mut(from.peer());
-        if dst.closed || dst.queue.len() < limit {
+        if dst.closed || dst.queue.len() < N {
             return Err(Error::InvalidArgs);
         }
         Ok(&mut dst.send_waiters)
@@ -186,7 +260,7 @@ impl<M, L: Default> Channel<M, L> {
     /// Cierra `at` porque ya nadie lo tiene (`Sys.gc` sobre un extremo
     /// muerto): descarta su cola y saca a todos los que esperaban en él o en
     /// su peer, porque ninguno puede seguir esperando.
-    pub fn close(&mut self, at: Side) -> Closed<M, L> {
+    pub fn close(&mut self, at: Side) -> Closed<M, L, N> {
         let me = self.half_mut(at);
         me.closed = true;
         let orphans = core::mem::take(&mut me.queue);
@@ -204,13 +278,18 @@ impl<M, L: Default> Channel<M, L> {
     /// Vacía la cola de `at` sin cerrarlo (lo usa el recolector con los
     /// extremos que marcó como basura: al soltar la cola caen sus últimas
     /// referencias y se cierran con [`close`](Self::close)).
-    pub fn take_queue(&mut self, at: Side) -> VecDeque<M> {
+    pub fn take_queue(&mut self, at: Side) -> Ring<M, N> {
         core::mem::take(&mut self.half_mut(at).queue)
     }
 
     /// Los mensajes en la cola de `at`, en orden.
     pub fn queue(&self, at: Side) -> impl Iterator<Item = &M> {
         self.half(at).queue.iter()
+    }
+
+    /// La cola de `at`.
+    pub fn ring(&self, at: Side) -> &Ring<M, N> {
+        &self.half(at).queue
     }
 
     /// Cuántos mensajes hay en la cola de `at`.
@@ -225,7 +304,7 @@ impl<M, L: Default> Channel<M, L> {
 
     /// Mensajes que entran en cada cola.
     pub fn limit(&self) -> usize {
-        self.limit
+        N
     }
 
     /// Lo que mira `wait` sobre el extremo `at` (ver [`crate::wait`]).
@@ -234,7 +313,7 @@ impl<M, L: Default> Channel<M, L> {
             queued: self.queued(at),
             peer_closed: self.is_closed(at.peer()),
             peer_queued: self.queued(at.peer()),
-            limit: self.limit,
+            limit: N,
         }
     }
 
@@ -252,10 +331,16 @@ impl<M, L: Default> Channel<M, L> {
     }
 }
 
-impl<M, L: Default> Half<M, L> {
+impl<M, L: Default, const N: usize> Default for Channel<M, L, N> {
+    fn default() -> Self {
+        Channel::new()
+    }
+}
+
+impl<M, L: Default, const N: usize> Half<M, L, N> {
     fn new() -> Self {
         Half {
-            queue: VecDeque::new(),
+            queue: Ring::new(),
             closed: false,
             recv_waiters: L::default(),
             send_waiters: L::default(),
@@ -269,11 +354,11 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    type Ch = Channel<u32, Vec<u32>>;
+    type Ch<const N: usize> = Channel<u32, Vec<u32>, N>;
 
     #[test]
     fn fifo_and_limit() {
-        let mut c = Ch::new(2);
+        let mut c = Ch::<2>::new();
         c.recv_waiters(Side::B).push(7);
         assert_eq!(c.send(Side::A, || Ok(1)).unwrap(), vec![7]);
         assert_eq!(c.send(Side::A, || Ok(2)).unwrap(), Vec::<u32>::new());
@@ -294,7 +379,7 @@ mod tests {
 
     #[test]
     fn build_error_changes_nothing() {
-        let mut c = Ch::new(2);
+        let mut c = Ch::<2>::new();
         c.recv_waiters(Side::B).push(7);
         assert_eq!(
             c.send(Side::A, || Err(Error::BadHandle)),
@@ -306,7 +391,7 @@ mod tests {
 
     #[test]
     fn rejected_recv_keeps_message_and_waiters() {
-        let mut c = Ch::new(1);
+        let mut c = Ch::<1>::new();
         c.send(Side::A, || Ok(1)).unwrap();
         c.send_waiters(Side::A).push(9);
         assert_eq!(
@@ -323,7 +408,7 @@ mod tests {
 
     #[test]
     fn close_wakes_everyone_and_drops_queue() {
-        let mut c = Ch::new(4);
+        let mut c = Ch::<4>::new();
         c.send(Side::B, || Ok(1)).unwrap();
         c.recv_waiters(Side::A).push(1);
         c.send_waiters(Side::B).push(2);
@@ -344,8 +429,28 @@ mod tests {
     }
 
     #[test]
+    fn ring_wraps_in_order() {
+        let mut c = Ch::<3>::new();
+        let mut next = 0;
+        let mut want = 0;
+        for round in 0..20 {
+            while c.send(Side::A, || Ok(next)).is_ok() {
+                next += 1;
+            }
+            assert_eq!(c.queued(Side::B), 3);
+            for _ in 0..(1 + round % 3) {
+                let (m, (), _) = c.recv_with(Side::B, |_| Ok(())).unwrap();
+                assert_eq!(m, want);
+                want += 1;
+            }
+            let q: Vec<u32> = c.queue(Side::B).copied().collect();
+            assert_eq!(q, (want..next).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn peer_closed_still_delivers_queue() {
-        let mut c = Ch::new(4);
+        let mut c = Ch::<4>::new();
         c.send(Side::A, || Ok(1)).unwrap();
         c.close(Side::A);
         let (m, (), _) = c.recv_with(Side::B, |_| Ok(())).unwrap();
@@ -358,18 +463,16 @@ mod tests {
 }
 
 /// Pruebas de Kani (ver `verification/kani.md`): desde un canal cualquiera
-/// (colas de hasta el límite, extremos cerrados o no, listas de espera
-/// cualesquiera), cada paso hace exactamente lo que dice su paso del modelo.
-/// El estado se mira sin armar vectores (largo y los dos primeros mensajes
-/// de cada cola) y las colas tienen su lugar reservado, para que el problema
-/// le quede chico a Kani.
+/// (colas de hasta el límite, que es 1 o 2, extremos cerrados o no, listas
+/// de espera cualesquiera), cada paso hace exactamente lo que dice su paso
+/// del modelo.
 #[cfg(kani)]
 mod proofs {
     use super::*;
 
     /// Las listas de espera son una marca: alcanza para ver cuál se
     /// devuelve, cuál queda vacía (0) y cuál no se toca.
-    type Ch = Channel<u8, u8>;
+    type Ch<const N: usize> = Channel<u8, u8, N>;
 
     fn any_side() -> Side {
         if kani::any() {
@@ -379,17 +482,20 @@ mod proofs {
         }
     }
 
-    /// Un canal cualquiera con límite 1 o 2.
-    fn any_channel() -> Ch {
-        let limit: usize = if kani::any() { 1 } else { 2 };
-        let mut c = Ch::new(limit);
-        // Con el lugar reservado: que la cola crezca (realloc de
-        // `VecDeque`, código de la biblioteca) deja a Kani sin memoria.
-        for h in c.halves.iter_mut() {
-            h.queue = VecDeque::with_capacity(2);
-        }
+    /// Un canal cualquiera: cada cola con lo que dejaron hasta dos envíos
+    /// (y un `recv` que corre el comienzo del anillo), cada extremo cerrado
+    /// o no, listas cualesquiera.
+    fn any_channel<const N: usize>() -> Ch<N> {
+        let mut c = Ch::<N>::new();
         for s in [Side::A, Side::B] {
             for _ in 0..2 {
+                if kani::any() {
+                    let m: u8 = kani::any();
+                    let _ = c.send(s.peer(), || Ok(m));
+                }
+            }
+            if kani::any() {
+                let _ = c.recv_with(s, |_| Ok(()));
                 if kani::any() {
                     let m: u8 = kani::any();
                     let _ = c.send(s.peer(), || Ok(m));
@@ -409,8 +515,8 @@ mod proofs {
     }
 
     /// Lo que hay en un extremo: largo de la cola y sus dos primeros
-    /// mensajes (el límite es 2), si está cerrado, quienes reciben en él y
-    /// quienes envían hacia él.
+    /// mensajes, si está cerrado, quienes reciben en él y quienes envían
+    /// hacia él.
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct End {
         len: usize,
@@ -420,9 +526,9 @@ mod proofs {
         send_w: u8,
     }
 
-    fn end(c: &mut Ch, s: Side) -> End {
-        let queue = &c.halves[s.index()].queue;
-        let q = [queue.get(0).copied(), queue.get(1).copied()];
+    fn end<const N: usize>(c: &mut Ch<N>, s: Side) -> End {
+        let r = c.ring(s);
+        let q = [r.get(0).copied(), r.get(1).copied()];
         End {
             len: c.queued(s),
             q,
@@ -433,17 +539,12 @@ mod proofs {
         }
     }
 
-    fn snap(c: &mut Ch, s: Side) -> (End, End) {
+    fn snap<const N: usize>(c: &mut Ch<N>, s: Side) -> (End, End) {
         (end(c, s), end(c, s.peer()))
     }
 
-    /// `send`: falla sin cambiar nada si el peer cerró, si su cola está
-    /// llena o si `build` falla; si no, encola al final y devuelve (y vacía)
-    /// la lista de quienes reciben en el peer. Nunca pasa del límite.
-    #[kani::proof]
-    #[kani::unwind(3)]
-    fn send_any() {
-        let mut c = any_channel();
+    fn send_check<const N: usize>() {
+        let mut c = any_channel::<N>();
         let from = any_side();
         let m: u8 = kani::any();
         let fail: bool = kani::any();
@@ -454,7 +555,7 @@ mod proofs {
         assert!(o2 == o);
         if d.closed {
             assert!(r == Err(Error::PeerClosed) && d2 == d);
-        } else if d.len >= c.limit() {
+        } else if d.len >= N {
             assert!(r == Err(Error::WouldBlock) && d2 == d);
         } else if fail {
             assert!(r == Err(Error::NoMemory) && d2 == d);
@@ -464,17 +565,24 @@ mod proofs {
             assert!(d.len == 0 || d2.q[0] == d.q[0]);
             assert!(d2.recv_w == 0 && d2.send_w == d.send_w && d2.closed == d.closed);
         }
-        assert!(d2.len <= c.limit());
+        assert!(d2.len <= N);
     }
 
-    /// `recv_with`: sin mensajes, `PeerClosed` o `WouldBlock` sin cambiar
-    /// nada; si `accept` rechaza, nada cambia (el mensaje sigue primero);
-    /// si acepta, entrega el primero (FIFO) y devuelve (y vacía) la lista de
-    /// quienes envían hacia este extremo.
+    /// `send`: falla sin cambiar nada si el peer cerró, si su cola está
+    /// llena o si `build` falla; si no, encola al final y devuelve (y vacía)
+    /// la lista de quienes reciben en el peer. Nunca pasa del límite.
     #[kani::proof]
     #[kani::unwind(3)]
-    fn recv_any() {
-        let mut c = any_channel();
+    fn send_any() {
+        if kani::any() {
+            send_check::<1>()
+        } else {
+            send_check::<2>()
+        }
+    }
+
+    fn recv_check<const N: usize>() {
+        let mut c = any_channel::<N>();
         let at = any_side();
         let reject: bool = kani::any();
         let (me, p) = snap(&mut c, at);
@@ -501,22 +609,30 @@ mod proofs {
         }
     }
 
-    /// `wait_recv` y `wait_send`: dan la lista justa exactamente cuando la
-    /// condición de espera del modelo vale (`waitRecv`, `waitSend`), y no
-    /// cambian nada más.
+    /// `recv_with`: sin mensajes, `PeerClosed` o `WouldBlock` sin cambiar
+    /// nada; si `accept` rechaza, nada cambia (el mensaje sigue primero);
+    /// si acepta, entrega el primero (FIFO) y devuelve (y vacía) la lista de
+    /// quienes envían hacia este extremo.
     #[kani::proof]
     #[kani::unwind(3)]
-    fn wait_any() {
-        let mut c = any_channel();
+    fn recv_any() {
+        if kani::any() {
+            recv_check::<1>()
+        } else {
+            recv_check::<2>()
+        }
+    }
+
+    fn wait_check<const N: usize>() {
+        let mut c = any_channel::<N>();
         let s = any_side();
-        let limit = c.limit();
         let (me, p) = snap(&mut c, s);
         let recv: bool = kani::any();
         let (should, got) = if recv {
             let should = me.len == 0 && !p.closed;
             (should, c.wait_recv(s).map(|l| *l = 77))
         } else {
-            let should = !p.closed && p.len >= limit;
+            let should = !p.closed && p.len >= N;
             (should, c.wait_send(s).map(|l| *l = 77))
         };
         let (me2, p2) = snap(&mut c, s);
@@ -532,23 +648,44 @@ mod proofs {
         }
     }
 
+    /// `wait_recv` y `wait_send`: dan la lista justa exactamente cuando la
+    /// condición de espera del modelo vale (`waitRecv`, `waitSend`), y no
+    /// cambian nada más.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn wait_any() {
+        if kani::any() {
+            wait_check::<1>()
+        } else {
+            wait_check::<2>()
+        }
+    }
+
+    fn close_check<const N: usize>() {
+        let mut c = any_channel::<N>();
+        let s = any_side();
+        let (me, p) = snap(&mut c, s);
+        let closed = c.close(s);
+        let (me2, p2) = snap(&mut c, s);
+        assert!(closed.orphans.len() == me.len);
+        assert!(closed.orphans.get(0).copied() == me.q[0]);
+        assert!(closed.orphans.get(1).copied() == me.q[1]);
+        assert!(closed.waiters == [me.recv_w, me.send_w, p.recv_w, p.send_w]);
+        assert!(me2.closed && me2.len == 0 && me2.recv_w == 0 && me2.send_w == 0);
+        assert!(p2.len == p.len && p2.q == p.q && p2.closed == p.closed);
+        assert!(p2.recv_w == 0 && p2.send_w == 0);
+    }
+
     /// `close`: el extremo queda cerrado y con la cola vacía (sus mensajes
     /// salen como huérfanos, en orden), las cuatro listas salen y quedan
     /// vacías, y la cola del peer no cambia.
     #[kani::proof]
     #[kani::unwind(3)]
     fn close_any() {
-        let mut c = any_channel();
-        let s = any_side();
-        let (me, p) = snap(&mut c, s);
-        let closed = c.close(s);
-        let (me2, p2) = snap(&mut c, s);
-        assert!(closed.orphans.len() == me.len);
-        assert!(closed.orphans.front().copied() == me.q[0]);
-        assert!(closed.orphans.get(1).copied() == me.q[1]);
-        assert!(closed.waiters == [me.recv_w, me.send_w, p.recv_w, p.send_w]);
-        assert!(me2.closed && me2.len == 0 && me2.recv_w == 0 && me2.send_w == 0);
-        assert!(p2.len == p.len && p2.q == p.q && p2.closed == p.closed);
-        assert!(p2.recv_w == 0 && p2.send_w == 0);
+        if kani::any() {
+            close_check::<1>()
+        } else {
+            close_check::<2>()
+        }
     }
 }

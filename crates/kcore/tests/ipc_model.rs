@@ -73,7 +73,7 @@ enum Wait {
 
 struct Sys {
     cells: Vec<CSpace<Obj>>,
-    chans: Vec<Channel<Msg, Vec<usize>>>,
+    chans: Vec<Channel<Msg, Vec<usize>, QUEUE_LIMIT>>,
     blocked: Vec<Option<Wait>>,
 }
 
@@ -211,7 +211,7 @@ impl Sys {
     fn create(&mut self, a: usize) -> Result<Vec<CapHandle>, Error> {
         self.running(a)?;
         let pair = self.chans.len();
-        self.chans.push(Channel::new(QUEUE_LIMIT));
+        self.chans.push(Channel::new());
         let caps = vec![
             Cap {
                 object: Obj {

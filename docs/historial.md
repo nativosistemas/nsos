@@ -1013,7 +1013,10 @@ scheduler.
 * La lógica de colas de un canal pasa a `kcore::channel` (sin `unsafe`, con
   tests en el host y Kani: `send_any`, `recv_any`, `wait_any`,
   `close_any`). El kernel la usa bajo el lock del canal y se queda con lo
-  que necesita el scheduler (dormir y despertar hilos).
+  que necesita el scheduler (dormir y despertar hilos). Cada cola es un
+  anillo de `QUEUE_LIMIT` lugares que se reserva al crear el canal (ya se
+  cobraba en `CHANNEL_KMEM`): antes era un `VecDeque` que crecía al
+  encolar, así que un envío podía pedir memoria con el lock tomado.
 * `tracegen` genera escenarios del modelo del IPC (`ipc_model.trace`) y el
   test `ipc_model` los repite sobre la `CSpace`, `kcore::channel` y
   `kcore::ipc_gc` reales, paso a paso (ver `verification/lean/README.md`).

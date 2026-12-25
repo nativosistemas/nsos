@@ -14,7 +14,6 @@ use crate::sched;
 use crate::sync::IrqSpinLock;
 use crate::waitlist::{self, WaitList};
 use alloc::collections::BTreeMap;
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -44,11 +43,10 @@ pub const CELL_KMEM: u64 = (sched::STACK_SIZE
 pub const MSG_KMEM: u64 = (core::mem::size_of::<QueuedMsg>()
     + nsos_abi::msg::MAX_CAPS * core::mem::size_of::<KCap>()
     + 64) as u64;
-/// Un canal: el par, sus dos extremos y el lugar de sus colas.
-pub const CHANNEL_KMEM: u64 = (core::mem::size_of::<ChannelPair>()
-    + 2 * core::mem::size_of::<Endpoint>()
-    + 2 * QUEUE_LIMIT * core::mem::size_of::<usize>()
-    + 256) as u64;
+/// Un canal: el par (con el lugar fijo de sus dos colas, que nunca crecen)
+/// y sus dos extremos.
+pub const CHANNEL_KMEM: u64 =
+    (core::mem::size_of::<ChannelPair>() + 2 * core::mem::size_of::<Endpoint>() + 256) as u64;
 /// Un mapeo de un objeto `Memory` (la lista puede duplicar su capacidad).
 pub const MAPPING_KMEM: u64 = (2 * core::mem::size_of::<Mapping>()) as u64;
 /// La estructura de un objeto `Memory` (sus marcos se cobran aparte).
@@ -284,6 +282,9 @@ pub type KCap = Cap<KObject>;
 
 // ---------------------------------------------------------------- canales
 
+/// La cola de un extremo.
+type Queue = nsos_kcore::channel::Ring<alloc::boxed::Box<QueuedMsg>, QUEUE_LIMIT>;
+
 /// Mensaje encolado: las capacidades ya no pertenecen a ninguna cell.
 ///
 /// Crear uno con [`QueuedMsg::new`] marca sus extremos como "en vuelo" para
@@ -420,7 +421,7 @@ pub fn ipc_gc() -> usize {
             })
             .collect();
         let garbage = nsos_kcore::ipc_gc::garbage(&graph);
-        let queues: Vec<VecDeque<alloc::boxed::Box<QueuedMsg>>> = nodes
+        let queues: Vec<Queue> = nodes
             .iter()
             .zip(&garbage)
             .filter(|(_, g)| **g)
@@ -448,13 +449,14 @@ fn wait_on(list: &mut WaitList) -> Result<(), Error> {
 /// Par de extremos conectados.
 pub struct ChannelPair {
     /// Colas y listas de espera de los dos extremos (`nsos_kcore::channel`).
-    /// Los mensajes van en caja: la cola guarda punteros, así lo que retiene
-    /// después de vaciarse es poco (y está en [`CHANNEL_KMEM`]). Las listas
+    /// Los mensajes van en caja: cada cola es un lugar fijo de
+    /// `QUEUE_LIMIT` punteros (está en [`CHANNEL_KMEM`]), así encolar nunca
+    /// pide memoria. Las listas
     /// de espera pueden tener varios hilos (varias cells con el mismo
     /// extremo): con un solo lugar, la segunda espera pisaba a la primera y
     /// esa no se despertaba nunca (lo encontró el modelo de
     /// `verification/lean/Nsos/Ipc.lean`).
-    ch: IrqSpinLock<Channel<alloc::boxed::Box<QueuedMsg>, WaitList>>,
+    ch: IrqSpinLock<Channel<alloc::boxed::Box<QueuedMsg>, WaitList, QUEUE_LIMIT>>,
     /// Contrato declarado al crearlo (0 = sin contrato). No cambia nunca: no
     /// hay forma de escribirlo después de `channel_create`
     /// (`Sys.step_contract_fixed` en `verification/lean/Nsos/ContractId.lean`).
@@ -502,7 +504,7 @@ pub fn channel_create_paid(
 
 fn channel_new(contract: u64, payer: Option<Arc<Account>>) -> (Arc<Endpoint>, Arc<Endpoint>) {
     let pair = Arc::new(ChannelPair {
-        ch: IrqSpinLock::new(Channel::new(QUEUE_LIMIT)),
+        ch: IrqSpinLock::new(Channel::new()),
         contract,
         payer,
     });
