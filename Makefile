@@ -78,8 +78,10 @@ lint:
 verify:
 	cd verification/lean && lake build && \
 		lake exe tracegen ../../crates/kcore/tests/data/cspace_model.trace \
-			../../crates/contract/tests/data/contract_model.trace
+			../../crates/contract/tests/data/contract_model.trace \
+			../../crates/kcore/tests/data/ipc_model.trace
 	cargo test -p nsos-kcore --test model_traces
+	cargo test -p nsos-kcore --test ipc_model
 	cargo test -p nsos-contract --test contract_model
 
 # Pruebas de Kani sobre el código Rust (ver verification/kani.md)
