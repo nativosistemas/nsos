@@ -482,35 +482,43 @@ mod proofs {
         }
     }
 
-    /// Un canal cualquiera: cada cola con lo que dejaron hasta dos envíos
-    /// (y un `recv` que corre el comienzo del anillo), cada extremo cerrado
+    /// Lo que dejaron en la cola de `s` hasta dos envíos, y quizás un
+    /// `recv` (que corre el comienzo del anillo) y otro envío. Sin `for`
+    /// sobre arreglos: Kani lee mal el `IntoIter` de un arreglo.
+    fn fill<const N: usize>(c: &mut Ch<N>, s: Side) {
+        if kani::any() {
+            let m: u8 = kani::any();
+            let _ = c.send(s.peer(), || Ok(m));
+        }
+        if kani::any() {
+            let m: u8 = kani::any();
+            let _ = c.send(s.peer(), || Ok(m));
+        }
+        if kani::any() {
+            let _ = c.recv_with(s, |_| Ok(()));
+            if kani::any() {
+                let m: u8 = kani::any();
+                let _ = c.send(s.peer(), || Ok(m));
+            }
+        }
+    }
+
+    /// Un canal cualquiera: colas llenadas con `fill`, cada extremo cerrado
     /// o no, listas cualesquiera.
     fn any_channel<const N: usize>() -> Ch<N> {
         let mut c = Ch::<N>::new();
-        for s in [Side::A, Side::B] {
-            for _ in 0..2 {
-                if kani::any() {
-                    let m: u8 = kani::any();
-                    let _ = c.send(s.peer(), || Ok(m));
-                }
-            }
-            if kani::any() {
-                let _ = c.recv_with(s, |_| Ok(()));
-                if kani::any() {
-                    let m: u8 = kani::any();
-                    let _ = c.send(s.peer(), || Ok(m));
-                }
-            }
+        fill(&mut c, Side::A);
+        fill(&mut c, Side::B);
+        if kani::any() {
+            let _ = c.close(Side::A);
         }
-        for s in [Side::A, Side::B] {
-            if kani::any() {
-                let _ = c.close(s);
-            }
+        if kani::any() {
+            let _ = c.close(Side::B);
         }
-        for s in [Side::A, Side::B] {
-            *c.recv_waiters(s) = kani::any();
-            *c.send_waiters(s) = kani::any();
-        }
+        *c.recv_waiters(Side::A) = kani::any();
+        *c.recv_waiters(Side::B) = kani::any();
+        *c.send_waiters(Side::A) = kani::any();
+        *c.send_waiters(Side::B) = kani::any();
         c
     }
 
@@ -620,8 +628,10 @@ mod proofs {
                 assert!(r.err() == Some(Error::NoMemory) && me2 == me);
             }
             first => {
-                let (m, got, w) = r.unwrap();
-                assert!(m as u16 == first && got == m && w == me.send_w);
+                assert!(r.is_ok());
+                if let Ok((m, got, w)) = r {
+                    assert!(m as u16 == first && got == m && w == me.send_w);
+                }
                 assert!(me2.len + 1 == me.len && me2.q0 == me.q1);
                 // Con límite 2, queda a lo sumo uno.
                 assert!(me2.q1 == NONE);
