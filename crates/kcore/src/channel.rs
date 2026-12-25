@@ -66,7 +66,7 @@ impl<M, const N: usize> Ring<M, N> {
     /// Una cola vacía.
     pub fn new() -> Self {
         Ring {
-            slots: core::array::from_fn(|_| None),
+            slots: [const { None }; N],
             head: 0,
             len: 0,
         }
@@ -514,13 +514,26 @@ mod proofs {
         c
     }
 
+    /// Un mensaje de la cola, o `NONE` si no hay (sin `Option` ni arreglos:
+    /// comparar esos le hace hacer a Kani un `memcmp` con bytes sin
+    /// inicializar).
+    const NONE: u16 = 256;
+
+    fn msg(m: Option<&u8>) -> u16 {
+        match m {
+            Some(&x) => x as u16,
+            None => NONE,
+        }
+    }
+
     /// Lo que hay en un extremo: largo de la cola y sus dos primeros
     /// mensajes, si está cerrado, quienes reciben en él y quienes envían
     /// hacia él.
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct End {
         len: usize,
-        q: [Option<u8>; 2],
+        q0: u16,
+        q1: u16,
         closed: bool,
         recv_w: u8,
         send_w: u8,
@@ -528,10 +541,11 @@ mod proofs {
 
     fn end<const N: usize>(c: &mut Ch<N>, s: Side) -> End {
         let r = c.ring(s);
-        let q = [r.get(0).copied(), r.get(1).copied()];
+        let (q0, q1) = (msg(r.get(0)), msg(r.get(1)));
         End {
             len: c.queued(s),
-            q,
+            q0,
+            q1,
             closed: c.is_closed(s),
             recv_w: *c.recv_waiters(s),
             // `send_waiters(from)` es la lista del peer de `from`.
@@ -561,8 +575,12 @@ mod proofs {
             assert!(r == Err(Error::NoMemory) && d2 == d);
         } else {
             assert!(r == Ok(d.recv_w));
-            assert!(d2.len == d.len + 1 && d2.q[d.len] == Some(m));
-            assert!(d.len == 0 || d2.q[0] == d.q[0]);
+            assert!(d2.len == d.len + 1);
+            if d.len == 0 {
+                assert!(d2.q0 == m as u16);
+            } else {
+                assert!(d2.q0 == d.q0 && d2.q1 == m as u16);
+            }
             assert!(d2.recv_w == 0 && d2.send_w == d.send_w && d2.closed == d.closed);
         }
         assert!(d2.len <= N);
@@ -572,7 +590,7 @@ mod proofs {
     /// llena o si `build` falla; si no, encola al final y devuelve (y vacía)
     /// la lista de quienes reciben en el peer. Nunca pasa del límite.
     #[kani::proof]
-    #[kani::unwind(3)]
+    #[kani::unwind(5)]
     fn send_any() {
         if kani::any() {
             send_check::<1>()
@@ -589,8 +607,8 @@ mod proofs {
         let r = c.recv_with(at, |m| if reject { Err(Error::NoMemory) } else { Ok(*m) });
         let (me2, p2) = snap(&mut c, at);
         assert!(p2 == p);
-        match me.q[0] {
-            None => {
+        match me.q0 {
+            NONE => {
                 let e = if p.closed {
                     Error::PeerClosed
                 } else {
@@ -598,12 +616,15 @@ mod proofs {
                 };
                 assert!(r.err() == Some(e) && me2 == me);
             }
-            Some(_) if reject => {
+            _ if reject => {
                 assert!(r.err() == Some(Error::NoMemory) && me2 == me);
             }
-            Some(first) => {
-                assert!(r.ok() == Some((first, first, me.send_w)));
-                assert!(me2.len + 1 == me.len && me2.q[0] == me.q[1] && me2.q[1].is_none());
+            first => {
+                let (m, got, w) = r.unwrap();
+                assert!(m as u16 == first && got == m && w == me.send_w);
+                assert!(me2.len + 1 == me.len && me2.q0 == me.q1);
+                // Con límite 2, queda a lo sumo uno.
+                assert!(me2.q1 == NONE);
                 assert!(me2.send_w == 0 && me2.recv_w == me.recv_w && me2.closed == me.closed);
             }
         }
@@ -614,7 +635,7 @@ mod proofs {
     /// si acepta, entrega el primero (FIFO) y devuelve (y vacía) la lista de
     /// quienes envían hacia este extremo.
     #[kani::proof]
-    #[kani::unwind(3)]
+    #[kani::unwind(5)]
     fn recv_any() {
         if kani::any() {
             recv_check::<1>()
@@ -652,7 +673,7 @@ mod proofs {
     /// condición de espera del modelo vale (`waitRecv`, `waitSend`), y no
     /// cambian nada más.
     #[kani::proof]
-    #[kani::unwind(3)]
+    #[kani::unwind(5)]
     fn wait_any() {
         if kani::any() {
             wait_check::<1>()
@@ -668,11 +689,11 @@ mod proofs {
         let closed = c.close(s);
         let (me2, p2) = snap(&mut c, s);
         assert!(closed.orphans.len() == me.len);
-        assert!(closed.orphans.get(0).copied() == me.q[0]);
-        assert!(closed.orphans.get(1).copied() == me.q[1]);
-        assert!(closed.waiters == [me.recv_w, me.send_w, p.recv_w, p.send_w]);
+        assert!(msg(closed.orphans.get(0)) == me.q0 && msg(closed.orphans.get(1)) == me.q1);
+        let w = &closed.waiters;
+        assert!(w[0] == me.recv_w && w[1] == me.send_w && w[2] == p.recv_w && w[3] == p.send_w);
         assert!(me2.closed && me2.len == 0 && me2.recv_w == 0 && me2.send_w == 0);
-        assert!(p2.len == p.len && p2.q == p.q && p2.closed == p.closed);
+        assert!(p2.len == p.len && p2.q0 == p.q0 && p2.q1 == p.q1 && p2.closed == p.closed);
         assert!(p2.recv_w == 0 && p2.send_w == 0);
     }
 
@@ -680,7 +701,7 @@ mod proofs {
     /// salen como huérfanos, en orden), las cuatro listas salen y quedan
     /// vacías, y la cola del peer no cambia.
     #[kani::proof]
-    #[kani::unwind(3)]
+    #[kani::unwind(5)]
     fn close_any() {
         if kani::any() {
             close_check::<1>()
