@@ -383,6 +383,39 @@ def emitOp (s : Sys) (ncells a : Nat) (op : IOp) : GenM (Sys × Nat × List Nat)
   emit s!"{a} {op.str} => {res} | {sysStr s' ncells}"
   return (s', who, hs)
 
+/-- Handles vivos de una lista de slots (el primero es el slot `i`). -/
+def liveGo : Nat → List (Slot Obj) → List Nat
+  | _, [] => []
+  | i, sl :: rest =>
+    match sl.cap with
+    | some _ => Handle.mk i sl.gen :: liveGo (i + 1) rest
+    | none => liveGo (i + 1) rest
+
+/-- Handles vivos de la cell `a`. -/
+def liveOf (s : Sys) (a : Nat) : Array Nat :=
+  match s.cellAt a with
+  | .ok cs => (liveGo 0 cs.slots).toArray
+  | .error _ => #[]
+
+/-- Handles vivos de la cell `a` a extremos con mensajes en su cola. -/
+def withMsgs (s : Sys) (a : Nat) : Array Nat :=
+  match s.cellAt a with
+  | .ok cs =>
+    ((liveGo 0 cs.slots).filter fun h =>
+      match cs.get h with
+      | .ok c => !(s.queue c.obj).isEmpty
+      | .error _ => false).toArray
+  | .error _ => #[]
+
+/-- Un handle de la cell: casi siempre uno vivo; si no, uno que tuvo (quizás
+viejo) o uno fabricado. -/
+def pickH (live pool : Array Nat) : GenM Nat := do
+  let k ← rand 10
+  if k < 7 && live.size > 0 then
+    return live[← rand live.size]!
+  else
+    pickHandle pool
+
 /-- Un escenario: `ncells` cells con CSpaces de `limit` capacidades, sin
 canales, y `len` operaciones al azar. -/
 def ipcTrace (ncells limit len : Nat) : GenM Unit := do
@@ -396,7 +429,8 @@ def ipcTrace (ncells limit len : Nat) : GenM Unit := do
     let r4 ← rand 4
     let a ← if (s.blocked a0).isSome && r4 != 0 then rand ncells else pure a0
     let k ← rand 100
-    let h ← pickHandle pools[a]!
+    let live := liveOf s a
+    let h ← pickH live pools[a]!
     let op ←
       if k < 10 then pure IOp.create
       else if k < 16 then do
@@ -412,7 +446,7 @@ def ipcTrace (ncells limit len : Nat) : GenM Unit := do
       else if k < 58 then do
         let n := [0, 0, 0, 0, 1, 1, 1, 2, 3, 5][← rand 10]!
         let mut hs : List Nat := []
-        for _ in [0:n] do hs := hs ++ [← pickHandle pools[a]!]
+        for _ in [0:n] do hs := hs ++ [← pickH live pools[a]!]
         let w := (← rand 3) == 0
         let op := IOp.send h lab hs w
         lab := lab + 1
@@ -423,8 +457,13 @@ def ipcTrace (ncells limit len : Nat) : GenM Unit := do
         lab := lab + cnt
         pure op
       else if k < 92 then do
+        -- La mitad de las veces, un extremo con mensajes.
+        let full := withMsgs s a
+        let pickFull := (← rand 2) == 0 && full.size > 0
+        let i ← rand (max full.size 1)
+        let hr := if pickFull then full.getD i h else h
         let w := (← rand 3) == 0
-        pure (IOp.recv h w)
+        pure (IOp.recv hr w)
       else pure (IOp.info h)
     let (s', who, hs) ← emitOp s ncells a op
     s := s'

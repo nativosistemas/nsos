@@ -1003,3 +1003,23 @@ ni virtio, así que su red necesita un driver para la GENET v5 de Broadcom
   `ring_any`, `config_any`.
 * QEMU no emula la GENET, así que lo que falta es la prueba en la placa
   ([raspberry-pi.md](raspberry-pi.md), paso 5).
+
+## Las colas de canal, comprobadas contra el modelo (hecho)
+
+Hasta ahora nada comprobaba que el IPC del kernel siguiera al modelo `Sys`
+de Lean: la lógica de colas vivía en `kernel/src/cell.rs`, mezclada con el
+scheduler.
+
+* La lógica de colas de un canal pasa a `kcore::channel` (sin `unsafe`, con
+  tests en el host y Kani: `send_any`, `recv_any`, `wait_any`,
+  `close_any`). El kernel la usa bajo el lock del canal y se queda con lo
+  que necesita el scheduler (dormir y despertar hilos).
+* `tracegen` genera escenarios del modelo del IPC (`ipc_model.trace`) y el
+  test `ipc_model` los repite sobre la `CSpace`, `kcore::channel` y
+  `kcore::ipc_gc` reales, paso a paso (ver `verification/lean/README.md`).
+* Diferencia encontrada y corregida: `recv` sacaba el mensaje antes de
+  saber si sus capacidades entraban en el CSpace del receptor, y si no
+  entraban lo devolvía al frente después de soltar el lock. Eso despertaba
+  emisores de más y, con varios receptores del mismo extremo, podía pasar
+  `QUEUE_LIMIT` o desordenar la cola. Ahora el mensaje se saca solo si
+  entró, como en el modelo.
