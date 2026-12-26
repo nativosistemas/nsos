@@ -130,6 +130,14 @@ make smoke-almacen   # la prueba completa: escribir, caída simulada,
 make demo-almacen    # lo mismo con 10 rondas de kill -9
 ```
 
+Después de cada `kill -9`, la versión recuperada tiene que estar entera y
+no ser más vieja que la última que el escritor imprimió como confirmada.
+Puede ser más nueva: la línea pasa por el búfer de la consola, y el
+`kill -9` se lleva lo que todavía no salió por el UART (en KVM se vieron
+más de cien versiones de diferencia, también en `main`). Nunca es una que
+el almacén no confirmó, porque el escritor pide cada versión con la
+anterior como esperada.
+
 A mano, cortando vos la luz:
 
 ```sh

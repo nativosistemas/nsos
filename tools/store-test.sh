@@ -11,9 +11,14 @@
 #    última confirmada), entera.
 # 3. Caídas de verdad: se arranca escribiendo sin parar y se mata QEMU
 #    (`kill -9`) en un momento al azar, varias veces. Después de cada una,
-#    al rearrancar, la versión recuperada tiene que ser la última que el
-#    escritor vio confirmada (o la siguiente, si se confirmó justo antes del
-#    corte) y estar entera.
+#    al rearrancar, la versión recuperada tiene que estar entera y no ser
+#    más vieja que la última que el escritor imprimió como confirmada. Puede
+#    ser más nueva: el escritor imprime después de cada confirmación, pero
+#    la línea pasa por el búfer de la consola, y el `kill -9` se lleva lo
+#    que todavía no salió por el UART (en KVM, a veces más de cien
+#    versiones). No puede ser una que el almacén no confirmó: el escritor
+#    pide cada versión con la anterior como esperada, y solo después de que
+#    le confirmaron la anterior.
 # 4. Disco ajeno (prueba negativa): un disco con un sector de arranque FAT.
 #    El almacén se niega a usarlo y el archivo queda idéntico.
 #
@@ -115,11 +120,12 @@ for i in $(seq "$ROUNDS"); do
     VLOG="$ROOT/build/almacen-kill-$i-verificar.log"
     boot verificar "$DISK" "$VLOG"
     got=$(recovered "$VLOG")
-    if [[ "$got" != "$last" && "$got" != "$((last + 1))" ]]; then
+    # `recovered` solo lee una versión que el escritor comprobó entera.
+    if [[ -z "$got" ]] || (( got < last )); then
         cat "$VLOG"
-        fail "ronda $i: la última versión confirmada era $last y se recuperó \"$got\""
+        fail "ronda $i: la última versión confirmada en el registro era $last y se recuperó \"$got\""
     fi
-    echo "almacen: ronda $i: QEMU muerto con kill -9 después de la versión $last; al rearrancar está la $got, entera"
+    echo "almacen: ronda $i: QEMU muerto con kill -9 después de la versión $last del registro; al rearrancar está la $got, entera"
 done
 
 # 4. Disco ajeno: no se toca.
