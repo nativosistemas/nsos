@@ -551,7 +551,7 @@ fn port_access(base: u64, len: u64, off: u64, width: u64, value: Option<u64>) ->
 /// Espera de una operación de canal: qué hacer con `WouldBlock`.
 /// `Poll`: devolverlo; `Never`: dormir; `At(d)`: dormir hasta `d` y después
 /// `TimedOut`. El hilo ya quedó registrado y marcado bloqueado por
-/// `send_with`/`try_recv`.
+/// `send_with`/`recv_with`.
 fn block_until(cell: &Cell, deadline: nsos_kcore::wait::Deadline) -> SysResult<()> {
     use nsos_kcore::wait::{expired, Deadline};
     if expired(deadline, crate::arch::time::now_ns()) {
@@ -646,7 +646,9 @@ fn channel_recv(cell: &Cell, h: CapHandle, uptr: u64, fl: u64) -> SysResult<u64>
 
 /// Recibe en `ep` hasta `deadline` y escribe el mensaje en `uptr` (ya
 /// comprobado escribible). Las capacidades entran al CSpace o, si no caben,
-/// el mensaje vuelve a la cola entero.
+/// el mensaje se queda primero en la cola, sin tocar (paso `recv` del
+/// modelo: si falla, nada cambia). El CSpace se toma antes que el canal,
+/// en el mismo orden que `send_msg`.
 fn recv_msg(
     cell: &Cell,
     ep: &cell::Endpoint,
@@ -655,18 +657,18 @@ fn recv_msg(
 ) -> SysResult<()> {
     let wait = deadline != nsos_kcore::wait::Deadline::Poll;
     let r = loop {
-        match ep.try_recv(wait) {
-            Ok(mut q) => {
+        let r = {
+            let mut cs = cell.cspace.lock();
+            ep.recv_with(wait, |q| {
                 let caps = q.take_caps();
-                match cell.cspace.lock().insert_all(caps) {
-                    Ok(hs) => break Ok((q, hs)),
-                    Err((e, caps)) => {
-                        q.put_caps(caps);
-                        ep.unrecv(q);
-                        break Err(e);
-                    }
-                }
-            }
+                cs.insert_all(caps).map_err(|(e, caps)| {
+                    q.put_caps(caps);
+                    e
+                })
+            })
+        };
+        match r {
+            Ok(v) => break Ok(v),
             Err(Error::WouldBlock) if wait => {
                 if let Err(e) = block_until(cell, deadline) {
                     break Err(e);

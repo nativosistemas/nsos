@@ -173,6 +173,8 @@ entra desde una cell:
   nuevos. Cada una debe tener `GRANT`; si alguna falla, el envío entero falla
   y el emisor no pierde nada (operación atómica).
 * **recv** saca el mensaje más antiguo. Cola vacía: bloquea o `WouldBlock`.
+  Si las capacidades del mensaje no entran en el CSpace del receptor,
+  `NoMemory` y el mensaje sigue primero en la cola, sin tocar.
 * **call** (`channel_call(h, msg, timeout_ns)`) = send + recv de la
   respuesta en el mismo extremo, en una syscall; la respuesta se escribe
   sobre `msg`. Requiere `SEND` y `RECV`, comprobados antes de enviar, y `msg`

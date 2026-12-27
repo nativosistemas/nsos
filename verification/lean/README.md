@@ -32,7 +32,7 @@ conecta con el modelo mediante **tests derivados del modelo** (ver abajo).
 | `Nsos/IntRemap.lean` | Remapeo de interrupciones: solo el IOAPIC dispara interrupciones, con los vectores de sus líneas (modelo antes del código). |
 | `Nsos/KnownHosts.lean` | Las claves conocidas de los servidores SSH (`known_hosts`): sin preguntar solo pasa la misma clave, y una entrada cambia solo porque alguien dijo que sí o la olvidó (modelo antes del código). |
 | `Nsos/Examples.lean` | Escenarios evaluados al compilar (ciclos de canales, dos cells esperando, handles viejos). |
-| `TraceGen.lean` | Genera `crates/kcore/tests/data/cspace_model.trace` y `crates/contract/tests/data/contract_model.trace`. |
+| `TraceGen.lean` | Genera `crates/kcore/tests/data/cspace_model.trace`, `crates/contract/tests/data/contract_model.trace` y `crates/kcore/tests/data/ipc_model.trace`. |
 
 ## Teoremas demostrados
 
@@ -378,9 +378,36 @@ Para los contratos, `tracegen` evalúa `Contract.check` sobre 412 contratos
 `nsos_contract::check` dé el mismo veredicto y la misma cota, y que las
 tablas que genera la macro `contract!` sean las del modelo.
 
-El IPC del kernel (`kernel/src/cell.rs`) todavía no tiene este puente porque
-depende del scheduler. Para tenerlo hay que mover la lógica de colas de canal
-a `kcore`.
+Para el IPC, `tracegen` ejecuta con `Sys.step` 81 escenarios de 2 a 4 cells
+(CSpaces de 3 a 1024 capacidades) con operaciones al azar: `create`, `dup`,
+`drop`, `send` y `recv` (con y sin espera, como el kernel: el paso
+`waitSend`/`waitRecv` va bajo el mismo lock que el intento fallido), colas
+llenas hasta `QUEUE_LIMIT`, capacidades que viajan en mensajes, extremos que
+se cierran y la recolección de lo inalcanzable. El kernel le pasa
+capacidades de una cell a otra (`give`, como `cell_spawn`) y se mira qué
+nombra un handle (`info`). Uno de los escenarios es fijo: un `recv` cuyas
+capacidades no entran en la CSpace del receptor (ver el punto 4 de abajo).
+Después de cada paso anota el resultado y el estado: qué cells están
+bloqueadas y en qué extremo, el largo de cada cola, los extremos cerrados y
+las capacidades vivas de cada cell.
+
+`crates/kcore/tests/ipc_model.rs` repite cada escenario con el código real
+que no depende del scheduler: una `CSpace` por cell, las colas y listas de
+espera de `nsos_kcore::channel` y el recolector `nsos_kcore::ipc_gc`, unidos
+como en `kernel/src/syscall.rs` y `kernel/src/cell.rs` (`Message::from_bytes`
+valida, el handle se resuelve con `get_with`, un extremo se cierra al morir
+su última referencia, el recolector corre después de `cap_drop` y de cada
+envío con capacidades). Exige el mismo resultado y el mismo estado que el
+modelo en cada paso, y que la traza tenga cells bloqueadas, colas llenas,
+peers cerrados y capacidades recibidas.
+
+Qué queda fuera del puente: la unión misma (en el test es una copia de lo
+que hacen `send_msg`, `recv_msg`, `channel_create` y `cap_drop`, no esas
+funciones), el conteo de referencias de `Arc` (el test cuenta capacidades),
+dormir y despertar hilos en el scheduler, los plazos (`TimedOut`), el cobro
+de memoria del kernel (`NoMemory` por cuota), `wait` (tiene su propio
+modelo, `Wait.lean`), `channel_call` (`Sys.call_inv`), la muerte de una cell
+y el contrato de cada canal (`ContractId.lean`).
 
 ## Límites que encontró el modelo (corregidos)
 
@@ -398,6 +425,17 @@ a `kcore`.
    dos cells con el mismo extremo se bloqueaban, la segunda pisaba a la
    primera y esa no se despertaba nunca. Ahora el kernel guarda una lista y
    despierta a todos (`Sys.step_wakeInv`, `Examples.wakeBoth`).
+4. **Un `recv` que no entraba cambiaba la cola.** Si las capacidades de un
+   mensaje no entraban en la CSpace del receptor, el kernel ya lo había
+   sacado de la cola: despertaba a los que esperaban lugar para enviar,
+   soltaba el lock y lo devolvía al frente. En el modelo un paso que falla
+   no cambia nada. La diferencia se veía con las trazas (un emisor
+   despertado de más) y, con varios receptores del mismo extremo, permitía
+   pasar `QUEUE_LIMIT` (otro emisor llenaba el hueco antes de la
+   devolución) o desordenar la cola (dos devoluciones en orden inverso).
+   Ahora `recv` toma la CSpace y después el canal (el mismo orden que
+   `send`) y saca el mensaje solo si sus capacidades entraron
+   (`Channel::recv_with`). Lo comprueba el escenario fijo de la traza.
 4. **Mapeos que sobrevivían a la capacidad.** Quien enviaba o soltaba una
    capacidad `Memory` seguía viendo el objeto mapeado. Ahora el kernel revoca
    esos mapeos (`Cell::revoke_mappings`; `Mem.step_iso`,
